@@ -64,6 +64,32 @@ class ASTGuard:
         "MCP 工具为无状态调用，请使用基于版本号的乐观并发控制（Optimistic Locking）。"
     )
 
+    # 元信息探查语句自愈型重定向提示（延续 ADR-0022，不放宽白名单）
+    _METADATA_TABLES_REMEDIATION: ClassVar[str] = (
+        "💡 自愈指引：sql_query 仅支持标准只读 SELECT 查询；"
+        "若需查看当前库的数据表或视图清单，请改用 schema_list_tables 工具。"
+    )
+    _METADATA_STRUCTURE_REMEDIATION: ClassVar[str] = (
+        "💡 自愈指引：sql_query 仅支持标准只读 SELECT 查询；"
+        "若需查看表列明细、主键、外键与索引结构，请改用 schema_describe_table 工具。"
+    )
+    _METADATA_SCHEMAS_REMEDIATION: ClassVar[str] = (
+        "💡 自愈指引：sql_query 仅支持标准只读 SELECT 查询；"
+        "若需查看实例下全部可见数据库/Schema，请改用标准 SQL 查询（如 MySQL/PostgreSQL: "
+        "SELECT schema_name FROM information_schema.schemata；SQLite: "
+        "SELECT name, type FROM sqlite_master WHERE type IN ('table', 'view')）。"
+    )
+    _SHOW_OTHER_REMEDIATION: ClassVar[str] = (
+        "💡 自愈指引：出于安全与最小暴露原则，sql_query 不开放 SHOW 运维或权限类指令；"
+        "查表清单请改用 schema_list_tables，查表结构请改用 schema_describe_table，"
+        "查实例下全部可见数据库/Schema 请改用标准查询 SELECT schema_name FROM information_schema.schemata。"
+    )
+    _PRAGMA_OTHER_REMEDIATION: ClassVar[str] = (
+        "💡 自愈指引：sql_query 不支持 SQLite PRAGMA 指令；"
+        "查表清单请改用 schema_list_tables，查表结构与索引请改用 schema_describe_table，"
+        "或改用标准查询 SELECT name, type FROM sqlite_master WHERE type IN ('table', 'view')。"
+    )
+
     # 严禁在只读查询中调用的高危系统函数与具有副作用函数（覆盖跨 9 大方言的敏感特征）
     _DANGEROUS_FUNCTIONS: ClassVar[frozenset[str]] = frozenset({
         # 1. 延时与拒绝服务
@@ -267,6 +293,65 @@ class ASTGuard:
         return raw_name, names
 
     @classmethod
+    def _classify_show_target(cls, target: str) -> str:
+        """根据 SHOW 指令目标关键词返回对应的自愈重定向提示."""
+        upper = target.strip().strip("'\"").upper()
+        if upper == "TABLES" or upper.startswith(("TABLES ", "FULL TABLES")):
+            return cls._METADATA_TABLES_REMEDIATION
+        if upper in {"DATABASES", "SCHEMAS"} or upper.startswith(("DATABASES ", "SCHEMAS ")):
+            return cls._METADATA_SCHEMAS_REMEDIATION
+        if upper.startswith(("CREATE TABLE", "COLUMNS", "FIELDS", "INDEX", "KEYS", "TABLE STATUS")):
+            return cls._METADATA_STRUCTURE_REMEDIATION
+        return cls._SHOW_OTHER_REMEDIATION
+
+    @classmethod
+    def _get_metadata_remediation(cls, expr: exp.Expression) -> str | None:
+        """为 SHOW/DESCRIBE/PRAGMA 等非破坏性元信息探查语句生成自愈重定向错误文案."""
+        root_name = type(expr).__name__
+
+        if isinstance(expr, exp.Show):
+            raw_target = expr.this.sql() if isinstance(expr.this, exp.Expression) else str(expr.this or "")
+            hint = cls._classify_show_target(raw_target)
+            return f"当前操作不是支持的只读查询语句（检测到语句类型: {root_name}）。{hint}"
+
+        if isinstance(expr, exp.Describe):
+            if isinstance(expr.this, cls._ALLOWED_QUERY_ROOTS):
+                return (
+                    f"当前操作不是支持的只读查询语句（检测到语句类型: {root_name}）。"
+                    "💡 自愈指引：若需查看 SQL 执行计划，请移除前置 EXPLAIN 并改用 sql_query(sql=..., explain=True)。"
+                )
+            return (
+                f"当前操作不是支持的只读查询语句（检测到语句类型: {root_name}）。"
+                f"{cls._METADATA_STRUCTURE_REMEDIATION}"
+            )
+
+        if isinstance(expr, exp.Pragma):
+            pragma_sql = expr.sql().upper()
+            if any(kw in pragma_sql for kw in ("TABLE_INFO", "TABLE_XINFO", "INDEX_LIST", "INDEX_INFO", "FOREIGN_KEY_LIST")):
+                hint = cls._METADATA_STRUCTURE_REMEDIATION
+            elif "DATABASE_LIST" in pragma_sql:
+                hint = cls._METADATA_SCHEMAS_REMEDIATION
+            else:
+                hint = cls._PRAGMA_OTHER_REMEDIATION
+            return f"当前操作不是支持的只读查询语句（检测到语句类型: {root_name}）。{hint}"
+
+        # PostgreSQL 与无方言模式下，sqlglot 会将 SHOW / DESCRIBE 降级解析为 exp.Command
+        if isinstance(expr, exp.Command):
+            cmd_head = str(expr.this or "").strip().upper()
+            if cmd_head == "SHOW":
+                arg = expr.args.get("expression")
+                arg_text = arg.name if isinstance(arg, exp.Expression) else str(arg or "")
+                hint = cls._classify_show_target(arg_text)
+                return f"当前操作不是支持的只读查询语句（检测到语句类型: Command/SHOW）。{hint}"
+            if cmd_head in {"DESCRIBE", "DESC"}:
+                return (
+                    "当前操作不是支持的只读查询语句（检测到语句类型: Command/DESCRIBE）。"
+                    f"{cls._METADATA_STRUCTURE_REMEDIATION}"
+                )
+
+        return None
+
+    @classmethod
     def _parse_and_validate_ast(
         cls,
         sql: str,
@@ -351,6 +436,10 @@ class ASTGuard:
                         f"只读查询中禁止包含结构定义操作（检测到非法节点: {node_name}）。"
                         "💡 自愈指引：若需变更数据表结构，请在开启 --allow-ddl 权限后改用 sql_ddl 工具执行（需开启 --allow-ddl 权限且传入 confirm=True）。"
                     )
+                if node is expr and isinstance(node, exp.Command):
+                    remediation = cls._get_metadata_remediation(node)
+                    if remediation is not None:
+                        raise SecurityViolationError(remediation)
                 raise SecurityViolationError(
                     f"只读查询中禁止包含修改或结构定义操作（检测到非法节点: {node_name}）。"
                 )
@@ -367,6 +456,9 @@ class ASTGuard:
                     f"只读查询中禁止包含结构定义操作（检测到语句类型: {root_name}）。"
                     "💡 自愈指引：若需变更数据表结构，请在开启 --allow-ddl 权限后改用 sql_ddl 工具执行（需开启 --allow-ddl 权限且传入 confirm=True）。"
                 )
+            remediation = cls._get_metadata_remediation(expr)
+            if remediation is not None:
+                raise SecurityViolationError(remediation)
             raise SecurityViolationError(
                 f"当前操作不是支持的只读查询语句（检测到语句类型: {root_name}）。"
             )

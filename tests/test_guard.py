@@ -445,5 +445,58 @@ def test_ddl_locking_read_blocked():
     assert "锁读" in str(exc_info.value) or "UPDATE" in str(exc_info.value)
 
 
+@pytest.mark.parametrize(
+    ("dialect", "sql", "expected_hint"),
+    [
+        ("mysql", "SHOW TABLES", "schema_list_tables"),
+        ("mysql", "SHOW FULL TABLES", "schema_list_tables"),
+        ("mysql", "SHOW TABLES FROM mydb", "schema_list_tables"),
+        ("postgresql", "SHOW TABLES", "schema_list_tables"),
+        (None, "SHOW TABLES", "schema_list_tables"),
+        ("mysql", "SHOW DATABASES", "information_schema.schemata"),
+        ("mysql", "SHOW SCHEMAS", "information_schema.schemata"),
+        ("postgresql", "SHOW DATABASES", "information_schema.schemata"),
+        (None, "SHOW DATABASES", "information_schema.schemata"),
+        ("mysql", "SHOW CREATE TABLE users", "schema_describe_table"),
+        ("mysql", "SHOW COLUMNS FROM users", "schema_describe_table"),
+        ("mysql", "SHOW INDEX FROM users", "schema_describe_table"),
+        ("mysql", "DESCRIBE users", "schema_describe_table"),
+        ("mysql", "DESC users", "schema_describe_table"),
+        ("mysql", "EXPLAIN users", "schema_describe_table"),
+        ("postgresql", "DESCRIBE users", "schema_describe_table"),
+        ("oracle", "DESCRIBE users", "schema_describe_table"),
+        ("mysql", "EXPLAIN SELECT * FROM users", "explain=True"),
+        ("mysql", "SHOW VARIABLES", "不开放 SHOW"),
+        ("mysql", "SHOW GRANTS", "不开放 SHOW"),
+        ("mysql", "SHOW PROCESSLIST", "不开放 SHOW"),
+        ("postgresql", "SHOW search_path", "不开放 SHOW"),
+        ("sqlite", "PRAGMA table_info(users)", "schema_describe_table"),
+        ("sqlite", "PRAGMA index_list(users)", "schema_describe_table"),
+        ("sqlite", "PRAGMA database_list", "information_schema.schemata"),
+        ("sqlite", "PRAGMA user_version", "不支持 SQLite PRAGMA"),
+    ],
+)
+def test_metadata_statements_blocked_with_self_healing_hints(
+    dialect: str | None,
+    sql: str,
+    expected_hint: str,
+):
+    """验证 SHOW/DESCRIBE/PRAGMA 等元信息语句维持白名单拦截并附带精准 ADR-0022 自愈指引 (#33)."""
+    with pytest.raises(SecurityViolationError) as exc_info:
+        ASTGuard.validate_and_rewrite_query(sql, dialect=dialect)
+    msg = str(exc_info.value)
+    assert "自愈指引" in msg
+    assert expected_hint in msg
+
+
+def test_non_metadata_command_keeps_generic_rejection():
+    """验证非元信息类的 Command 语句仍触发严格通用拒绝，不误报元信息自愈指引."""
+    with pytest.raises(SecurityViolationError) as exc_info:
+        ASTGuard.validate_and_rewrite_query("GRANT ALL ON users TO attacker", dialect="postgresql")
+    msg = str(exc_info.value)
+    assert "schema_list_tables" not in msg
+    assert "schema_describe_table" not in msg
+
+
 
 
