@@ -43,12 +43,17 @@ def _execute_readonly_sql_sync(
     @param safe_sql: 经 AST 校验的安全 SQL
     @return: (列名列表, 行字典列表)
     """
+    dialect_name = engine.dialect.name
     with engine.connect() as conn:
-        DialectReadOnlyAdapter.apply_readonly(conn, engine.dialect.name)
-        result = conn.execute(text(safe_sql))
-        cols = list(result.keys()) if result.returns_rows else []
-        rows = [dict(row._mapping) for row in result.fetchall()] if result.returns_rows else []
-        return cols, rows
+        readonly_applied = DialectReadOnlyAdapter.apply_readonly(conn, dialect_name)
+        try:
+            result = conn.execute(text(safe_sql))
+            cols = list(result.keys()) if result.returns_rows else []
+            rows = [dict(row._mapping) for row in result.fetchall()] if result.returns_rows else []
+            return cols, rows
+        finally:
+            if readonly_applied:
+                DialectReadOnlyAdapter.restore_readwrite(conn, dialect_name)
 
 
 def _execute_query_sync(

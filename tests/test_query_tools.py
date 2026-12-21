@@ -577,6 +577,59 @@ async def test_sql_query_max_text_length_config():
     assert data_unlim["data"][0]["content"] == long_content
 
 
+@pytest.mark.asyncio
+async def test_sql_query_does_not_pollute_pool_for_dml_and_ddl(tmp_path):
+    """回归测试 #34：SQLite 文件库连续执行 DDL -> DML -> sql_query(含异常/explain) -> DML -> DDL 均不被只读会话污染."""
+    from atengk_mcp_server_rdbms.tools.sql_ddl import register_ddl_tools
+    from atengk_mcp_server_rdbms.tools.sql_dml import register_dml_tools
+
+    db_file = tmp_path / "pool_repro.db"
+    registry = ConnectionRegistry()
+    registry.register_url(f"sqlite:///{db_file.as_posix()}", name="default", read_only=False)
+    server = MCPServer(name="test-pool-repro")
+    register_query_tools(server, registry)
+    register_dml_tools(server, registry, allow_dml=True)
+    register_ddl_tools(server, registry, allow_ddl=True)
+
+    ddl_create = await server.call_tool(
+        "sql_ddl",
+        {"sql": "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)", "confirm": True},
+    )
+    assert ddl_create.structured_content["success"] is True
+
+    dml_before = await server.call_tool(
+        "sql_dml",
+        {"sql": "INSERT INTO t (id, v) VALUES (1, 'before_query')"},
+    )
+    assert dml_before.structured_content["rows_affected"] == 1
+
+    query_res = await server.call_tool("sql_query", {"sql": "SELECT id, v FROM t"})
+    assert query_res.structured_content["data"] == [{"id": 1, "v": "before_query"}]
+
+    # 执行计划与失败查询同样不能污染连接池
+    explain_res = await server.call_tool(
+        "sql_query", {"sql": "SELECT id, v FROM t", "explain": True}
+    )
+    assert explain_res.structured_content["row_count"] >= 1
+
+    with pytest.raises(ToolError):
+        await server.call_tool("sql_query", {"sql": "SELECT * FROM non_existent_table"})
+
+    dml_after = await server.call_tool(
+        "sql_dml",
+        {"sql": "UPDATE t SET v = 'after_query' WHERE id = 1"},
+    )
+    assert dml_after.structured_content["success"] is True
+    assert dml_after.structured_content["rows_affected"] == 1
+
+    ddl_after = await server.call_tool(
+        "sql_ddl",
+        {"sql": "ALTER TABLE t ADD COLUMN note TEXT", "confirm": True},
+    )
+    assert ddl_after.structured_content["success"] is True
+    registry.close_all()
+
+
 
 
 

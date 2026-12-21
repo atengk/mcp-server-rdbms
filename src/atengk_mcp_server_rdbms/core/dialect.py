@@ -31,13 +31,24 @@ class DialectReadOnlyAdapter:
         "postgres": "SET TRANSACTION READ ONLY",
         "kingbase": "SET TRANSACTION READ ONLY",
         "kingbase8": "SET TRANSACTION READ ONLY",
-        "mysql": "SET SESSION TRANSACTION READ ONLY",
-        "mariadb": "SET SESSION TRANSACTION READ ONLY",
-        "tidb": "SET SESSION TRANSACTION READ ONLY",
+        "mysql": "START TRANSACTION READ ONLY",
+        "mariadb": "START TRANSACTION READ ONLY",
+        "tidb": "START TRANSACTION READ ONLY",
         "oracle": "SET TRANSACTION READ ONLY",
         "dm": "SET TRANSACTION READ ONLY",
         "clickhouse": "SET readonly = 1",
     }
+
+    # 需要显式 SQL 对称恢复读写状态的会话/连接级方言指令
+    _RESET_READWRITE_COMMANDS: ClassVar[dict[str, str]] = {
+        "sqlite": "PRAGMA query_only = OFF",
+    }
+
+    # 只读模式不可在同一会话内回退的方言（例如 ClickHouse 在 readonly=1 下执行 SET readonly=0 必报 Code 164），
+    # 退出只读查询时直接销毁物理连接以防污染连接池
+    _INVALIDATE_AFTER_READONLY_DIALECTS: ClassVar[frozenset[str]] = frozenset({
+        "clickhouse",
+    })
 
     @classmethod
     def get_readonly_sql(cls, dialect: str) -> str | None:
@@ -48,6 +59,60 @@ class DialectReadOnlyAdapter:
         """
         base_dialect = dialect.lower().split("+")[0]
         return cls._READONLY_COMMANDS.get(base_dialect)
+
+    @classmethod
+    def get_reset_sql(cls, dialect: str) -> str | None:
+        """根据方言名称获取退出只读后需对称执行的读写恢复 SQL 指令.
+
+        事务级方言（PostgreSQL、MySQL、Oracle 等）随回滚自动解除只读，无需额外 SQL，返回 None。
+
+        @param dialect: 数据库方言标识
+        @return: 对应的读写恢复指令，无需显式恢复则返回 None
+        """
+        base_dialect = dialect.lower().split("+")[0]
+        return cls._RESET_READWRITE_COMMANDS.get(base_dialect)
+
+    @classmethod
+    def should_invalidate_on_release(cls, dialect: str) -> bool:
+        """判断方言在应用只读状态后是否必须通过销毁物理连接避免污染连接池.
+
+        @param dialect: 数据库方言标识
+        @return: True 表示释放时需调用 conn.invalidate()，False 表示可安全复用
+        """
+        base_dialect = dialect.lower().split("+")[0]
+        return base_dialect in cls._INVALIDATE_AFTER_READONLY_DIALECTS
+
+    @classmethod
+    def restore_readwrite(cls, conn: Connection, dialect: str) -> None:
+        """在只读查询结束时恢复连接读写状态，或销毁不可逆/异常的物理连接以防污染连接池.
+
+        @param conn: 活跃 SQLAlchemy 数据库连接
+        @param dialect: 数据库方言标识
+        """
+        if conn.closed or conn.invalidated:
+            return
+
+        if cls.should_invalidate_on_release(dialect):
+            conn.invalidate()
+            return
+
+        reset_sql = cls.get_reset_sql(dialect)
+        if not reset_sql:
+            return
+
+        try:
+            # 先回滚可能因查询报错而中断的当前事务，确保连接级复位语句可靠执行
+            conn.rollback()
+            conn.execute(text(reset_sql))
+            conn.commit()
+        except SQLAlchemyError as exc:
+            logger.warning(
+                "数据库方言 '%s' 恢复读写会话状态 ('%s') 失败，已销毁物理连接防止污染连接池: %s",
+                dialect,
+                reset_sql,
+                exc,
+            )
+            conn.invalidate()
 
     @classmethod
     def apply_readonly(

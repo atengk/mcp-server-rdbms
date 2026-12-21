@@ -25,12 +25,12 @@
 2. **跨方言只读会话适配器 (Dialect Read-Only Session Adapter)**：
    - 在 `sql_query` 执行查询时，对底层数据库连接强制应用只读会话属性；
    - 针对已知主流方言实施策略模式初始化：
-     - PostgreSQL / Kingbase: 执行 `SET default_transaction_read_only = on`；
-     - MySQL / MariaDB / TiDB: 执行 `SET SESSION TRANSACTION READ ONLY`；
-     - SQLite: 执行 `PRAGMA query_only = ON`；
+     - PostgreSQL / Kingbase: 执行事务级 `SET TRANSACTION READ ONLY`（随回滚自动解除，零会话污染）；
+     - MySQL / MariaDB / TiDB: 执行事务级 `START TRANSACTION READ ONLY`（保护当前查询事务且不触碰 `SESSION` 默认模式，避免连接池污染导致后续 `sql_dml`/`sql_ddl` 报 `1792`）；
+     - SQLite: 执行连接级 `PRAGMA query_only = ON`，并在 `try ... finally` 中对称恢复 `PRAGMA query_only = OFF`（复位失败时调用 `conn.invalidate()` 销毁物理连接）；
      - Oracle / 达梦 (DM): 事务首条语句执行 `SET TRANSACTION READ ONLY`；
-     - ClickHouse: 附加会话设置 `SET readonly = 1`；
-   - 对未知方言实施优雅容错降级（Best-Effort with Graceful Degradation）：尝试标准只读声明，若方言不支持则记录日志降级，确保通用性不受损。
+     - ClickHouse: 附加会话设置 `SET readonly = 1`；因 ClickHouse 禁止在只读模式下回退为 `0`（Code 164），释放时直接调用 `conn.invalidate()` 销毁物理连接避免污染连接池；
+   - 对未知方言实施优雅容错降级（Best-Effort with Graceful Degradation）：尝试标准事务级 `SET TRANSACTION READ ONLY`，若方言不支持则记录日志降级，确保通用性不受损。
 
 3. **双轨防御模式 (Dual-Mode Defense)**：
    - 默认启用全量副作用函数防御矩阵与跨方言会话只读适配器；
@@ -42,3 +42,10 @@
 - **全品类 RDBMS 纵深防护**：覆盖 PostgreSQL、MySQL、Oracle、MSSQL、ClickHouse、达梦、人大金仓与 SQLite 等全量方言；
 - **双重保险**：AST 静态拦截（防御读文件与高危表函数）与数据库引擎物理只读事务（防御未预期的隐式写入）互为兜底，牢不可破；
 - **无破坏性兼容**：普通只读查询、聚合分析、PostGIS 空间函数及用户合法只读函数不受任何误杀影响。
+
+## 修订记录
+
+- **2026-12-21（Issue #34 连接池只读污染修复）**：
+  - 修正原 ADR 对 PostgreSQL/Kingbase 指令的表述，与实现对齐为事务级 `SET TRANSACTION READ ONLY`；
+  - 将 MySQL/MariaDB/TiDB 由 `SET SESSION TRANSACTION READ ONLY` 调整为 `START TRANSACTION READ ONLY`（原会话级指令在 SQLAlchemy 2.0 隐式 `BEGIN` 后不会约束当前查询，反而持续污染归还连接池后的物理连接）；
+  - 确立连接级只读约束释放契约：可逆方言（SQLite）必须在 `finally` 对称恢复且异常时 `conn.invalidate()`；不可逆方言（ClickHouse，Code 164 限制）释放时直接 `conn.invalidate()`，禁止下发必败的 `SET readonly = 0`。
