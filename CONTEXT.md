@@ -33,7 +33,7 @@ _避免使用_: 工具分类 (Tool Category)、模块前缀 (Module Prefix)
 _避免使用_: 数据格式化器 (Data Formatter)、JSON 转换器 (JSON Dumper)
 
 **超时熔断器 (Circuit Breaker)**:
-在设定时限（默认 30s）内强行中断长时间失控慢查询并释放连接的守护机制。
+由数据库原生语句超时与应用层取消共同构成的双层守护机制，在设定时限内强行中断失控查询或变更并释放受损连接。
 _避免使用_: 超时控制器 (Timeout Controller)、看门狗 (Watchdog)
 
 **模式过滤器 (Schema Filter)**:
@@ -283,5 +283,25 @@ _避免使用_: 脱敏标记 (Mask Flag)、敏感字段提示 (Sensitive Field H
 **审计字面量脱敏 (Audit Literal Sanitization)**:
 在审计流水落盘与资源暴露前，自动识别并掩码 SQL 文本及异常堆栈中内嵌的隐私字面量与敏感列赋值内容的日志净化机制。
 _避免使用_: 日志清理 (Log Cleaning)、SQL 擦除 (SQL Wiping)
+
+**查询行集硬顶 (Query Row Hard Cap)**:
+服务端强制执行的单次查询最大返回行数上限，用于兜底约束显式超大 LIMIT 并防止结果集撑爆内存与上下文。
+_避免使用_: 分页上限 (Page Limit)、最大条数 (Max Count)
+
+**变更演练模式 (Mutation Dry-Run)**:
+在受写权限门禁约束的事务内试执行 DML 语句以校验合法性并测算精确影响行数、随后无条件回滚且不落盘的预演机制。
+_避免使用_: 模拟执行 (Mock Run)、预览写操作 (Write Preview)
+
+**变更行数熔断器 (Affected-Rows Circuit Breaker)**:
+由服务端独立管控的单次原子变更累计影响行数硬上限，越界时立即全量回滚整个事务以阻断大表误伤的安全护栏。
+_避免使用_: 批量限制 (Batch Limit)、行数校验器 (Row Validator)
+
+**表级访问策略 (Table Access Policy)**:
+遵循拒绝优先原则对 Schema 与数据表实施白名单与黑名单隔离、且在元数据探查与 AST 守卫双向生效的访问边界规则。
+_避免使用_: 表权限列表 (Table Permission List)、库表过滤器 (Table Filter)
+
+**就绪探针路由 (Readiness Probe)**:
+面向容器编排与负载均衡器公开的免认证数据库连接就绪检测端点，与纯进程级存活探针分离以避免数据库瞬断引发重启风暴。
+_避免使用_: 健康检查接口 (Health Check)、存活探针 (Liveness Probe)
 
 
