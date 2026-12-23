@@ -218,3 +218,23 @@ async def test_sql_ddl_slow_operation_warning(ddl_env):
     assert data["warning"] is not None
     assert "当前结构变更耗时较长" in data["warning"]
 
+
+@pytest.mark.asyncio
+async def test_sql_ddl_unknown_db_wrapped_and_audited(ddl_env):
+    """测试 sql_ddl 传入不存在的 db 别名时抛出 ToolError 并记入失败审计."""
+    make_server, _, audit_file = ddl_env
+    server = make_server(allow_ddl=True)
+
+    with pytest.raises(ToolError) as exc_info:
+        await server.call_tool(
+            "sql_ddl",
+            {"sql": "CREATE TABLE ghost_t (id INT)", "confirm": True, "db": "missing_db"},
+        )
+    assert "missing_db" in str(exc_info.value)
+
+    last_entry = json.loads(audit_file.read_text(encoding="utf-8").strip().splitlines()[-1])
+    assert last_entry["status"] == "FAILED"
+    assert last_entry["db"] == "missing_db"
+    assert last_entry["duration_ms"] == round(last_entry["duration_ms"], 2)
+
+

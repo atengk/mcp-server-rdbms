@@ -38,8 +38,74 @@ DEFAULT_DIALECT_PORTS: dict[str, int] = {
 }
 
 TRUE_BOOLEAN_STRINGS: frozenset[str] = frozenset({"1", "true", "yes", "on", "t"})
+LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1", "[::1]"})
+
+
+def is_loopback_host(host: str) -> bool:
+    """判断监听主机地址是否为本地回环地址."""
+    return host.strip().lower() in LOOPBACK_HOSTS
 DEFAULT_SLOW_QUERY_THRESHOLD_MS: float = 1000.0
 DEFAULT_MAX_TEXT_LENGTH: int = 2048
+DEFAULT_MAX_ROWS: int = 1000
+DEFAULT_TIMEOUT_SECONDS: float = 30.0
+DEFAULT_MAX_AFFECTED_ROWS: int = 1000
+DEFAULT_POOL_SIZE: int = 5
+DEFAULT_MAX_OVERFLOW: int = 10
+DEFAULT_POOL_TIMEOUT: int = 30
+DEFAULT_POOL_RECYCLE: int = 3600
+DEFAULT_CONNECT_TIMEOUT: int = 10
+
+
+def _parse_int_env(
+    key: str,
+    default: int,
+    *,
+    arg_value: int | None = None,
+    min_value: int | None = None,
+    env: Mapping[str, str] | None = None,
+) -> int:
+    """解析整型配置项（CLI 参数优先，非法或缺失时安全回退默认值）."""
+    val: int
+    if arg_value is not None:
+        val = arg_value
+    else:
+        raw = get_env(key, env=env)
+        if raw is None:
+            val = default
+        else:
+            try:
+                val = int(raw)
+            except (ValueError, TypeError):
+                val = default
+    if min_value is not None:
+        return max(min_value, val)
+    return val
+
+
+def _parse_float_env(
+    key: str,
+    default: float,
+    *,
+    arg_value: float | None = None,
+    min_value: float | None = None,
+    env: Mapping[str, str] | None = None,
+) -> float:
+    """解析浮点配置项（CLI 参数优先，非法或缺失时安全回退默认值）."""
+    val: float
+    if arg_value is not None:
+        val = arg_value
+    else:
+        raw = get_env(key, env=env)
+        if raw is None:
+            val = default
+        else:
+            try:
+                val = float(raw)
+            except (ValueError, TypeError):
+                val = default
+    if min_value is not None:
+        return max(min_value, val)
+    return val
 
 
 def get_slow_query_threshold_ms(env: Mapping[str, str] | None = None) -> float:
@@ -427,16 +493,77 @@ def resolve_runtime_config(
     )
 
     arg_max_text_length = getattr(args, "max_text_length", None) if args else None
-    max_text_length_env = get_env("MCP_RDBMS_MAX_TEXT_LENGTH", env=source)
-    if arg_max_text_length is not None:
-        max_text_length = arg_max_text_length
-    elif max_text_length_env is not None:
-        try:
-            max_text_length = int(max_text_length_env)
-        except ValueError:
-            max_text_length = DEFAULT_MAX_TEXT_LENGTH
+    max_text_length = _parse_int_env(
+        "MCP_RDBMS_MAX_TEXT_LENGTH",
+        DEFAULT_MAX_TEXT_LENGTH,
+        arg_value=arg_max_text_length,
+        env=source,
+    )
+
+    arg_max_rows = getattr(args, "max_rows", None) if args else None
+    max_rows = _parse_int_env(
+        "MCP_RDBMS_MAX_ROWS",
+        DEFAULT_MAX_ROWS,
+        arg_value=arg_max_rows,
+        min_value=1,
+        env=source,
+    )
+
+    arg_default_timeout = getattr(args, "default_timeout", None) if args else None
+    default_timeout = _parse_float_env(
+        "MCP_RDBMS_DEFAULT_TIMEOUT",
+        DEFAULT_TIMEOUT_SECONDS,
+        arg_value=arg_default_timeout,
+        min_value=0.001,
+        env=source,
+    )
+
+    arg_max_affected_rows = getattr(args, "max_affected_rows", None) if args else None
+    max_affected_rows = _parse_int_env(
+        "MCP_RDBMS_MAX_AFFECTED_ROWS",
+        DEFAULT_MAX_AFFECTED_ROWS,
+        arg_value=arg_max_affected_rows,
+        env=source,
+    )
+
+    pool_size = _parse_int_env(
+        "MCP_RDBMS_POOL_SIZE", DEFAULT_POOL_SIZE, min_value=1, env=source
+    )
+    max_overflow = _parse_int_env(
+        "MCP_RDBMS_MAX_OVERFLOW", DEFAULT_MAX_OVERFLOW, min_value=0, env=source
+    )
+    pool_timeout = _parse_int_env(
+        "MCP_RDBMS_POOL_TIMEOUT", DEFAULT_POOL_TIMEOUT, min_value=1, env=source
+    )
+    pool_recycle = _parse_int_env(
+        "MCP_RDBMS_POOL_RECYCLE", DEFAULT_POOL_RECYCLE, min_value=-1, env=source
+    )
+    connect_timeout = _parse_int_env(
+        "MCP_RDBMS_CONNECT_TIMEOUT", DEFAULT_CONNECT_TIMEOUT, min_value=1, env=source
+    )
+
+    readonly_dbs = tuple(
+        alias.lower()
+        for alias in parse_comma_list(get_env("MCP_RDBMS_READONLY_DBS", env=source))
+    )
+    allowed_schemas = parse_comma_list(get_env("MCP_RDBMS_ALLOWED_SCHEMAS", env=source))
+    denied_schemas = parse_comma_list(get_env("MCP_RDBMS_DENIED_SCHEMAS", env=source))
+    allowed_tables = parse_comma_list(get_env("MCP_RDBMS_ALLOWED_TABLES", env=source))
+    denied_tables = parse_comma_list(get_env("MCP_RDBMS_DENIED_TABLES", env=source))
+
+    arg_require_auth = bool(getattr(args, "require_auth", False)) if args else False
+    require_auth = arg_require_auth or parse_bool_env(
+        get_env("MCP_RDBMS_REQUIRE_AUTH", env=source)
+    )
+
+    arg_no_query_token = bool(getattr(args, "no_query_token", False)) if args else False
+    allow_query_token_env = get_env("MCP_RDBMS_ALLOW_QUERY_TOKEN", env=source)
+    if arg_no_query_token:
+        allow_query_token = False
+    elif allow_query_token_env is not None:
+        allow_query_token = parse_bool_env(allow_query_token_env)
     else:
-        max_text_length = DEFAULT_MAX_TEXT_LENGTH
+        allow_query_token = True
 
     return ServerRuntimeConfig(
         config_file=config_file,
@@ -463,6 +590,21 @@ def resolve_runtime_config(
         mask_enabled=mask_enabled,
         mask_columns=mask_columns,
         max_text_length=max_text_length,
+        max_rows=max_rows,
+        default_timeout=default_timeout,
+        max_affected_rows=max_affected_rows,
+        pool_size=pool_size,
+        max_overflow=max_overflow,
+        pool_timeout=pool_timeout,
+        pool_recycle=pool_recycle,
+        connect_timeout=connect_timeout,
+        readonly_dbs=readonly_dbs,
+        allowed_schemas=allowed_schemas,
+        denied_schemas=denied_schemas,
+        allowed_tables=allowed_tables,
+        denied_tables=denied_tables,
+        require_auth=require_auth,
+        allow_query_token=allow_query_token,
     )
 
 

@@ -6,7 +6,10 @@ mcp-server-rdbms: 方言识别与缺失驱动智能拦截注册表.
 """
 
 import logging
-from typing import ClassVar
+import math
+import time
+from dataclasses import dataclass
+from typing import Any, ClassVar
 
 from sqlalchemy import Connection, text
 from sqlalchemy.engine import make_url
@@ -16,6 +19,256 @@ from atengk_mcp_server_rdbms.core.audit import AuditLogger, audit_logger
 from atengk_mcp_server_rdbms.core.exceptions import DriverMissingError
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass
+class TimeoutHandle:
+    """数据库原生语句超时状态句柄，用于安全对称复位或销毁受损连接.
+
+    @author Ateng
+    @since 2026-12-23
+    """
+
+    dialect: str
+    applied: bool = False
+    reset_sql: str | None = None
+    dbapi_conn: Any = None
+    reset_kind: str | None = None  # "sqlite_progress" | "oracle_call_timeout" | "mssql_timeout" | "sql" | None
+    previous_value: Any = None
+
+
+class DialectTimeoutAdapter:
+    """跨方言原生语句超时适配器：下发引擎层超时保护并支持异常识别与安全复位.
+
+    @author Ateng
+    @since 2026-12-23
+    """
+
+    _TIMEOUT_ERROR_MARKERS: ClassVar[tuple[str, ...]] = (
+        "interrupted",
+        "statement timeout",
+        "canceling statement due to statement timeout",
+        "querycanceled",
+        "maximum statement execution time exceeded",
+        "max_statement_time exceeded",
+        "lock wait timeout exceeded",
+        "timeout_exceeded",
+        "ora-01013",
+        "dpy-4024",
+        "hyt00",
+        "query timeout expired",
+    )
+
+    @staticmethod
+    def _get_dbapi_conn(conn: Connection) -> Any:
+        """安全获取 SQLAlchemy 连接底层的原始 DBAPI 连接对象."""
+        try:
+            fairy = conn.connection
+            return getattr(fairy, "dbapi_connection", None) or getattr(fairy, "connection", None)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("提取底层 DBAPI 连接对象失败，跳过原生驱动属性设置: %s", exc)
+            return None
+
+    @classmethod
+    def apply_timeout(
+        cls,
+        conn: Connection,
+        dialect: str,
+        timeout_seconds: float,
+        *,
+        is_read_only: bool = True,
+    ) -> TimeoutHandle:
+        """在活跃连接上应用数据库原生语句超时约束，不支持时优雅降级.
+
+        @param conn: 活跃 SQLAlchemy 数据库连接
+        @param dialect: 数据库方言标识
+        @param timeout_seconds: 超时时限（秒）
+        @param is_read_only: 是否为只读查询场景
+        @return: TimeoutHandle 句柄，供 finally 阶段复位
+        """
+        base = dialect.lower().split("+")[0]
+        timeout_ms = max(1, int(timeout_seconds * 1000))
+        timeout_sec_int = max(1, math.ceil(timeout_seconds))
+
+        if base == "sqlite":
+            dbapi_conn = cls._get_dbapi_conn(conn)
+            if dbapi_conn is not None and hasattr(dbapi_conn, "set_progress_handler"):
+                deadline = time.monotonic() + timeout_seconds
+
+                def _progress_handler() -> int:
+                    return 1 if time.monotonic() >= deadline else 0
+
+                try:
+                    dbapi_conn.set_progress_handler(_progress_handler, 10000)
+                    return TimeoutHandle(
+                        dialect=base,
+                        applied=True,
+                        dbapi_conn=dbapi_conn,
+                        reset_kind="sqlite_progress",
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("SQLite 注入 progress_handler 超时守卫失败，降级外层超时: %s", exc)
+            return TimeoutHandle(dialect=base, applied=False)
+
+        if base in {"postgresql", "postgres", "kingbase", "kingbase8", "cockroachdb"}:
+            sql = f"SET LOCAL statement_timeout = {timeout_ms}"
+            try:
+                conn.execute(text(sql))
+                return TimeoutHandle(dialect=base, applied=True, reset_kind=None)
+            except SQLAlchemyError as exc:
+                logger.warning("方言 '%s' 下发原生语句超时 ('%s') 失败，降级为外层超时熔断: %s", dialect, sql, exc)
+                return TimeoutHandle(dialect=base, applied=False)
+
+        if base in {"mysql", "tidb"}:
+            if is_read_only:
+                sql = f"SET SESSION max_execution_time = {timeout_ms}"
+                reset_sql = "SET SESSION max_execution_time = 0"
+            else:
+                sql = f"SET SESSION innodb_lock_wait_timeout = {timeout_sec_int}"
+                reset_sql = "SET SESSION innodb_lock_wait_timeout = DEFAULT"
+            try:
+                conn.execute(text(sql))
+                return TimeoutHandle(
+                    dialect=base,
+                    applied=True,
+                    reset_sql=reset_sql,
+                    reset_kind="sql",
+                )
+            except SQLAlchemyError as exc:
+                logger.warning("方言 '%s' 下发原生语句超时 ('%s') 失败，降级为外层超时熔断: %s", dialect, sql, exc)
+                return TimeoutHandle(dialect=base, applied=False)
+
+        if base == "mariadb":
+            sql = f"SET SESSION max_statement_time = {round(timeout_seconds, 3)}"
+            try:
+                conn.execute(text(sql))
+                return TimeoutHandle(
+                    dialect=base,
+                    applied=True,
+                    reset_sql="SET SESSION max_statement_time = 0",
+                    reset_kind="sql",
+                )
+            except SQLAlchemyError as exc:
+                logger.warning("MariaDB 下发原生语句超时失败，降级为外层超时熔断: %s", exc)
+                return TimeoutHandle(dialect=base, applied=False)
+
+        if base == "clickhouse":
+            sql = f"SET max_execution_time = {timeout_sec_int}"
+            try:
+                conn.execute(text(sql))
+                return TimeoutHandle(
+                    dialect=base,
+                    applied=True,
+                    reset_sql="SET max_execution_time = 0",
+                    reset_kind="sql",
+                )
+            except SQLAlchemyError as exc:
+                logger.warning("ClickHouse 下发原生语句超时失败，降级为外层超时熔断: %s", exc)
+                return TimeoutHandle(dialect=base, applied=False)
+
+        if base == "oracle":
+            dbapi_conn = cls._get_dbapi_conn(conn)
+            if dbapi_conn is not None and hasattr(dbapi_conn, "call_timeout"):
+                try:
+                    prev = getattr(dbapi_conn, "call_timeout", 0)
+                    dbapi_conn.call_timeout = timeout_ms
+                    return TimeoutHandle(
+                        dialect=base,
+                        applied=True,
+                        dbapi_conn=dbapi_conn,
+                        reset_kind="oracle_call_timeout",
+                        previous_value=prev,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Oracle 设置 call_timeout 失败，降级为外层超时熔断: %s", exc)
+            return TimeoutHandle(dialect=base, applied=False)
+
+        if base == "mssql":
+            dbapi_conn = cls._get_dbapi_conn(conn)
+            if dbapi_conn is not None and hasattr(dbapi_conn, "timeout"):
+                try:
+                    prev = getattr(dbapi_conn, "timeout", 0)
+                    dbapi_conn.timeout = timeout_sec_int
+                    return TimeoutHandle(
+                        dialect=base,
+                        applied=True,
+                        dbapi_conn=dbapi_conn,
+                        reset_kind="mssql_timeout",
+                        previous_value=prev,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("MSSQL 设置 timeout 失败，降级为外层超时熔断: %s", exc)
+            return TimeoutHandle(dialect=base, applied=False)
+
+        logger.debug("方言 '%s' 暂无内置原生语句超时指令，依赖外层超时熔断器兜底。", dialect)
+        return TimeoutHandle(dialect=base, applied=False)
+
+    @classmethod
+    def restore_timeout(cls, conn: Connection, handle: TimeoutHandle | None) -> None:
+        """复位连接级超时配置；复位失败时销毁物理连接防止污染连接池."""
+        if handle is None or not handle.applied:
+            return
+        if conn.closed or conn.invalidated:
+            return
+
+        if handle.reset_kind == "sqlite_progress" and handle.dbapi_conn is not None:
+            try:
+                handle.dbapi_conn.set_progress_handler(None, 0)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("复位 SQLite progress_handler 失败，销毁连接: %s", exc)
+                conn.invalidate()
+            return
+
+        if handle.reset_kind == "oracle_call_timeout" and handle.dbapi_conn is not None:
+            try:
+                handle.dbapi_conn.call_timeout = handle.previous_value or 0
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("复位 Oracle call_timeout 失败，销毁连接: %s", exc)
+                conn.invalidate()
+            return
+
+        if handle.reset_kind == "mssql_timeout" and handle.dbapi_conn is not None:
+            try:
+                handle.dbapi_conn.timeout = handle.previous_value or 0
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("复位 MSSQL timeout 失败，销毁连接: %s", exc)
+                conn.invalidate()
+            return
+
+        if handle.reset_kind == "sql" and handle.reset_sql:
+            try:
+                conn.execute(text(handle.reset_sql))
+            except SQLAlchemyError as exc:
+                logger.warning(
+                    "复位方言 '%s' 超时配置 ('%s') 失败，销毁物理连接防止污染连接池: %s",
+                    handle.dialect,
+                    handle.reset_sql,
+                    exc,
+                )
+                conn.invalidate()
+
+    @classmethod
+    def safe_invalidate(cls, conn: Connection) -> None:
+        """销毁受损物理连接防止污染连接池（对 SQLite 纯内存库豁免销毁，改为安全回滚避免清空内存表）."""
+        if conn.closed or conn.invalidated:
+            return
+        url = conn.engine.url
+        if conn.engine.dialect.name == "sqlite" and url.database in (None, "", ":memory:"):
+            try:
+                conn.rollback()
+            except SQLAlchemyError as exc:
+                logger.debug("SQLite 内存库超时回滚异常: %s", exc)
+            return
+        conn.invalidate()
+
+    @classmethod
+    def is_timeout_exception(cls, exc: Exception) -> bool:
+        """判断底层数据库异常是否由原生语句超时熔断触发."""
+        msg = str(exc).lower()
+        orig = getattr(exc, "orig", None)
+        orig_msg = str(orig).lower() if orig is not None else ""
+        combined = f"{msg} {orig_msg}"
+        return any(marker in combined for marker in cls._TIMEOUT_ERROR_MARKERS)
 
 
 class DialectReadOnlyAdapter:
@@ -31,6 +284,7 @@ class DialectReadOnlyAdapter:
         "postgres": "SET TRANSACTION READ ONLY",
         "kingbase": "SET TRANSACTION READ ONLY",
         "kingbase8": "SET TRANSACTION READ ONLY",
+        "cockroachdb": "SET TRANSACTION READ ONLY",
         "mysql": "START TRANSACTION READ ONLY",
         "mariadb": "START TRANSACTION READ ONLY",
         "tidb": "START TRANSACTION READ ONLY",

@@ -154,3 +154,71 @@ connections:
     assert p_test.mask_columns == ()
 
 
+def test_connection_pool_policy_and_thread_safety(tmp_path):
+    """测试连接池参数、表级访问策略分层合并、max_affected_rows 与多线程 get_engine 单例性."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from atengk_mcp_server_rdbms.core.policy import TableAccessPolicy
+
+    db_file = tmp_path / "pool_test.db"
+    cfg_file = tmp_path / "conns.yaml"
+    cfg_file.write_text(
+        f"""
+default: erp
+connections:
+  erp:
+    url: "sqlite:///{db_file.as_posix()}"
+    read_only: false
+    pool_size: 3
+    max_overflow: 4
+    pool_timeout: 15
+    pool_recycle: 1800
+    connect_timeout: 8
+    max_affected_rows: 250
+    allowed_tables: ["orders*", "users"]
+    denied_tables: ["orders_secret"]
+  crm:
+    url: "sqlite:///:memory:"
+    read_only: true
+""",
+        encoding="utf-8",
+    )
+
+    global_policy = TableAccessPolicy(
+        allowed_tables=("global_*",),
+        denied_tables=("*_password*",),
+    )
+    reg = ConnectionRegistry.from_file(
+        cfg_file,
+        pool_size=6,
+        max_overflow=12,
+        max_affected_rows=500,
+        access_policy=global_policy,
+    )
+
+    # 1. 验证连接池参数与 max_affected_rows 继承/覆盖
+    p_erp = reg.get_profile("erp")
+    assert p_erp.pool_size == 3
+    assert p_erp.max_overflow == 4
+    assert p_erp.pool_timeout == 15
+    assert p_erp.pool_recycle == 1800
+    assert p_erp.connect_timeout == 8
+    assert reg.get_effective_max_affected_rows("erp") == 250
+    assert reg.get_effective_max_affected_rows("crm") == 500
+
+    # 2. 验证表级访问策略：黑并白覆
+    erp_policy = reg.get_effective_policy("erp")
+    assert erp_policy.allowed_tables == ("orders*", "users")
+    assert erp_policy.denied_tables == ("*_password*", "orders_secret")
+    crm_policy = reg.get_effective_policy("crm")
+    assert crm_policy.allowed_tables == ("global_*",)
+    assert crm_policy.denied_tables == ("*_password*",)
+
+    # 3. 验证多线程并发 get_engine 返回同一个 Engine 实例且无竞态泄露
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        engines = list(pool.map(lambda _: reg.get_engine("erp"), range(16)))
+    assert len({id(e) for e in engines}) == 1
+    reg.close_all()
+
+
+

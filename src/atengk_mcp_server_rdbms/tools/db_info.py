@@ -29,10 +29,15 @@ _SCHEMA_QUERIES: dict[str, str] = {
     "sqlite": "SELECT 'main'",
     "postgresql": "SELECT current_schema()",
     "cockroachdb": "SELECT current_schema()",
+    "kingbase": "SELECT current_schema()",
+    "kingbase8": "SELECT current_schema()",
     "mysql": "SELECT database()",
     "mariadb": "SELECT database()",
+    "tidb": "SELECT database()",
     "oracle": "SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') FROM DUAL",
+    "dm": "SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') FROM DUAL",
     "mssql": "SELECT SCHEMA_NAME()",
+    "clickhouse": "SELECT currentDatabase()",
 }
 
 # 方言特异性 User 查询映射
@@ -40,10 +45,15 @@ _USER_QUERIES: dict[str, str] = {
     "sqlite": "SELECT 'sqlite'",
     "postgresql": "SELECT current_user",
     "cockroachdb": "SELECT current_user",
+    "kingbase": "SELECT current_user",
+    "kingbase8": "SELECT current_user",
     "mysql": "SELECT current_user()",
     "mariadb": "SELECT current_user()",
+    "tidb": "SELECT current_user()",
     "oracle": "SELECT USER FROM DUAL",
+    "dm": "SELECT USER FROM DUAL",
     "mssql": "SELECT SUSER_SNAME()",
+    "clickhouse": "SELECT currentUser()",
 }
 
 
@@ -140,7 +150,9 @@ def register_db_info_tool(server: MCPServer, registry: ConnectionRegistry) -> No
             except (DriverMissingError, ConnectionNotFoundError) as exc:
                 raise ToolError(str(exc)) from exc
             except SQLAlchemyError as exc:
-                raise ToolError(f"数据库执行错误: {exc}") from exc
+                raise ToolError(
+                    f"数据库执行错误: {registry.sanitize_error_for_db(str(exc), db)}"
+                ) from exc
 
         # 2. 缺省调用：获取全部连接清单（密码强制安全脱敏）
         connections = registry.get_summaries()
@@ -155,11 +167,12 @@ def register_db_info_tool(server: MCPServer, registry: ConnectionRegistry) -> No
                     fetch_database_info, registry, default_alias
                 )
             except (SQLAlchemyError, RdbmsMcpError, OSError, TimeoutError) as exc:
-                logger.warning("默认数据库探查失败，实施容灾降级: %s", exc)
+                clean_err = registry.sanitize_error_for_db(str(exc), default_alias)
+                logger.warning("默认数据库探查失败，实施容灾降级: %s", clean_err)
                 current_connection = {
                     "connection": default_alias,
                     "status": "error",
-                    "error": str(exc),
+                    "error": clean_err,
                 }
 
         return {

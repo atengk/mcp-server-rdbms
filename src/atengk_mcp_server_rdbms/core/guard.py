@@ -5,14 +5,37 @@ mcp-server-rdbms: 基于 sqlglot 的 AST 语法树安全分析与 LIMIT 注入�
 @since 2026-10-04
 """
 
+import logging
 import re
+from dataclasses import dataclass
 from typing import Any, ClassVar
 
 import sqlglot
 from sqlglot import exp
+from sqlglot.dialects.dialect import Dialect as SqlglotDialect
 from sqlglot.errors import ParseError
 
 from atengk_mcp_server_rdbms.core.exceptions import SecurityViolationError
+from atengk_mcp_server_rdbms.core.policy import TableAccessPolicy
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class PreparedQuery:
+    """经 AST 校验、行集硬顶夹紧与访问策略校验后的可执行查询载荷.
+
+    @author Ateng
+    @since 2026-12-23
+    """
+
+    sql: str
+    fetch_sql: str
+    effective_limit: int | None
+    clamped: bool = False
+    auto_limited: bool = False
+    probe_overflow: bool = False
+    original_sql_limit: int | None = None
 
 
 class ASTGuard:
@@ -24,6 +47,16 @@ class ASTGuard:
 
     _EXPLAIN_PREFIX_PATTERN: ClassVar[re.Pattern[str]] = re.compile(
         r"^\s*explain(\s+query\s+plan|\s+plan\s+for)?\s+", re.IGNORECASE
+    )
+    _EXPLAIN_LEADING_PATTERN: ClassVar[re.Pattern[str]] = re.compile(
+        r"^\s*explain\b", re.IGNORECASE
+    )
+    _EXPLAIN_PAREN_HEADER_PATTERN: ClassVar[re.Pattern[str]] = re.compile(
+        r"^\s*explain\s*(?P<opts>\([^)]*\))\s*(?P<body>.+)$", re.IGNORECASE | re.DOTALL
+    )
+    _EXPLAIN_KEYWORD_HEADER_PATTERN: ClassVar[re.Pattern[str]] = re.compile(
+        r"^\s*explain\b(?P<header>.*?)\b(?=(?:select|with|values|insert|update|delete|merge|create|alter|drop|truncate)\b)(?P<body>.+)$",
+        re.IGNORECASE | re.DOTALL,
     )
     _DANGEROUS_EXPLAIN_MODIFIERS: ClassVar[re.Pattern[str]] = re.compile(
         r"\b(analyze|execute)\b", re.IGNORECASE
@@ -52,10 +85,18 @@ class ASTGuard:
         exp.Except,
     )
 
-    # 方言别名映射：解决 SQLAlchemy 方言名与 sqlglot 方言名的命名差异
+    # 方言别名映射：解决 SQLAlchemy/国产/兼容方言名与 sqlglot 方言名的命名差异
     _DIALECT_MAP: ClassVar[dict[str, str]] = {
         "postgresql": "postgres",
+        "postgres": "postgres",
         "mssql": "tsql",
+        "sqlserver": "tsql",
+        "dm": "oracle",
+        "kingbase": "postgres",
+        "kingbase8": "postgres",
+        "cockroachdb": "postgres",
+        "mariadb": "mysql",
+        "tidb": "mysql",
     }
 
     # 全 MCP 工具禁止使用排他或共享锁读修饰符的统一错误说明
@@ -96,17 +137,38 @@ class ASTGuard:
         "pg_sleep",
         "sleep",
         "waitfor",
-        # 2. 序列与状态递增
+        "benchmark",
+        # 2. 序列与状态递增 / 会话参数修改 / 咨询锁
         "nextval",
         "setval",
         "lastval",
-        # 3. 进程与连接中断运维与归档
+        "set_config",
+        "pg_export_snapshot",
+        "pg_advisory_lock",
+        "pg_advisory_xact_lock",
+        "pg_try_advisory_lock",
+        "pg_advisory_unlock",
+        "pg_advisory_unlock_all",
+        "pg_advisory_lock_shared",
+        "get_lock",
+        "release_lock",
+        "release_all_locks",
+        "is_free_lock",
+        "is_used_lock",
+        # 3. 进程与连接中断运维与归档 / 动态 SQL 执行
         "pg_terminate_backend",
         "pg_cancel_backend",
         "pg_reload_conf",
         "pg_rotate_logfile",
         "pg_create_restore_point",
         "pg_switch_wal",
+        "query_to_xml",
+        "query_to_json",
+        "query_to_xml_and_xmlschema",
+        "table_to_xml",
+        "database_to_xml",
+        "cursor_to_xml",
+        "schema_to_xml",
         # 4. 文件与目录 I/O (CWE-200)
         "pg_read_file",
         "pg_read_binary_file",
@@ -125,7 +187,8 @@ class ASTGuard:
         "lo_create",
         # 6. 动态扩展与库加载
         "load_extension",
-        # 7. 远程执行与跨库链接
+        "fts3_tokenizer",
+        # 7. 远程执行与跨库/外部数据源表函数
         "dblink",
         "dblink_exec",
         "dblink_connect",
@@ -140,7 +203,22 @@ class ASTGuard:
         "remotesecure",
         "url",
         "s3",
+        "s3cluster",
         "hdfs",
+        "hdfscluster",
+        "azureblobstorage",
+        "mysql",
+        "postgresql",
+        "odbc",
+        "jdbc",
+        "input",
+        "cluster",
+        "clusterallreplicas",
+        "executable",
+        "executablepool",
+        "mongodb",
+        "redis",
+        "httpuritype",
         # 8. 进程派生与操作系统交互
         "xp_cmdshell",
         "xp_dirtree",
@@ -156,8 +234,15 @@ class ASTGuard:
         "utl_file",
         "dbms_lob",
         "utl_http",
+        "utl_tcp",
+        "utl_inaddr",
+        "utl_smtp",
         "dbms_pipe",
         "dbms_scheduler",
+        "dbms_xmlgen",
+        "dbms_ldap",
+        "dbms_sql",
+        "dbms_sys_sql",
         "ctxsys.driload",
     })
 
@@ -211,10 +296,148 @@ class ASTGuard:
 
     @classmethod
     def _normalize_dialect(cls, dialect: str | None) -> str | None:
-        """归一化方言名称至 sqlglot 兼容标识."""
+        """归一化方言名称至 sqlglot 兼容标识，未知第三方方言安全降级为通用 ANSI 方言."""
         if not dialect:
             return None
-        return cls._DIALECT_MAP.get(dialect.lower(), dialect.lower())
+        base = dialect.lower().split("+")[0].strip()
+        if not base:
+            return None
+        mapped = cls._DIALECT_MAP.get(base, base)
+        if SqlglotDialect.get(mapped) is None:
+            logger.debug("方言 '%s' 未内置于 sqlglot，降级为通用 ANSI 语法解析（仍执行 Fail-Closed 校验）。", dialect)
+            return None
+        return mapped
+
+    @classmethod
+    def _check_dangerous_calls(
+        cls,
+        expr: exp.Expression,
+        *,
+        strict_functions: bool = False,
+        context_label: str = "SQL 操作",
+    ) -> None:
+        """全链路深度校验 AST 中是否存在高危副作用函数、包调用或外部数据源表函数."""
+        for node in expr.walk():
+            if isinstance(node, (exp.Anonymous, exp.Func)):
+                raw_name, names = cls._resolve_call_names(node)
+
+                matched = names.intersection(cls._DANGEROUS_FUNCTIONS) or names.intersection(
+                    cls._DANGEROUS_PACKAGES
+                )
+                if matched:
+                    target = next(iter(matched))
+                    raise SecurityViolationError(
+                        f"{context_label}中禁止调用具有副作用或高危系统函数（检测到高危函数或包调用: {target}）。"
+                        "💡 自愈指引：严禁在 SQL 中调用涉及文件系统访问、大对象写操作、跨库执行、动态 SQL 或系统运维的高危函数。请在语句中剔除该调用。"
+                    )
+
+                if strict_functions and raw_name not in cls._ALLOWED_PURE_FUNCTIONS:
+                    raise SecurityViolationError(
+                        f"严格函数模式已开启：禁止调用未在白名单中的函数（检测到函数: {raw_name}）。"
+                        "💡 自愈指引：当前服务运行在 --strict-functions 严格安全模式下，仅允许使用内置的纯标量、数学、字符串与聚合函数。"
+                    )
+
+            if isinstance(node, exp.Table):
+                table_name = node.name.lower()
+                if table_name in cls._DANGEROUS_FUNCTIONS:
+                    alias = node.args.get("alias")
+                    if isinstance(node.this, (exp.Anonymous, exp.Func)) or (
+                        alias and getattr(alias, "columns", None)
+                    ):
+                        raise SecurityViolationError(
+                            f"{context_label}中禁止调用具有副作用或高危系统函数（检测到高危函数或包调用: {table_name}）。"
+                            "💡 自愈指引：严禁通过外部数据源表函数直接读取宿主机文件或外部网络资源。请改用已注册的物理业务表。"
+                        )
+
+    @staticmethod
+    def _visible_cte_names_for_node(table_node: exp.Table) -> set[str]:
+        """按 SQL 词法作用域计算对指定表引用节点真正可见的本地 CTE 别名集合（防子查询同名 CTE 绕过）."""
+        visible: set[str] = set()
+        curr: exp.Expression | None = table_node
+        while curr is not None:
+            parent = curr.parent
+            if parent is None:
+                break
+            with_clause = parent.args.get("with_")
+            if isinstance(with_clause, exp.With):
+                is_recursive = bool(with_clause.args.get("recursive"))
+                # 判断当前分支是否位于 WITH 子句内部的某个 CTE 定义体内
+                if curr is with_clause:
+                    # 找到 table_node 直接所在的 CTE 索引，仅其前置 CTE（递归时含自身）可见
+                    enclosing_cte = table_node.find_ancestor(exp.CTE)
+                    for cte in with_clause.expressions:
+                        cte_name = getattr(cte, "alias_or_name", None)
+                        if cte is enclosing_cte:
+                            if is_recursive and cte_name:
+                                visible.add(cte_name.lower())
+                            break
+                        if cte_name:
+                            visible.add(cte_name.lower())
+                else:
+                    # 位于带 WITH 的主查询体中：该层全部 CTE 对当前节点可见
+                    for cte in with_clause.expressions:
+                        cte_name = getattr(cte, "alias_or_name", None)
+                        if cte_name:
+                            visible.add(cte_name.lower())
+            curr = parent
+        return visible
+
+    @classmethod
+    def _check_table_access_policy(
+        cls,
+        expr: exp.Expression,
+        policy: TableAccessPolicy | None,
+        default_schema: str | None = None,
+    ) -> None:
+        """基于 AST 提取全部真实表引用并按词法作用域精确区分 CTE 与物理表，执行拒绝优先策略校验."""
+        if policy is None or policy.is_empty():
+            return
+
+        for table_node in expr.find_all(exp.Table):
+            if isinstance(table_node.this, (exp.Anonymous, exp.Func)):
+                continue
+            tbl_name = table_node.name
+            if not tbl_name:
+                continue
+            explicit_schema = table_node.db or None
+            # 仅当目标无显式 Schema 限定且在当前词法作用域内存在可见 CTE 定义时才豁免
+            if explicit_schema is None and tbl_name.lower() in cls._visible_cte_names_for_node(
+                table_node
+            ):
+                continue
+            effective_schema = explicit_schema or default_schema
+            policy.check_table_access(tbl_name, schema=effective_schema)
+
+    @staticmethod
+    def _extract_static_limit(expr: exp.Expression) -> int | None:
+        """从顶层查询 AST 中提取静态整型 LIMIT / FETCH 行数上限，非静态或缺失返回 None."""
+        limit_node = expr.args.get("limit")
+        if limit_node is None:
+            return None
+        val_node: exp.Expression | None = None
+        if isinstance(limit_node, exp.Limit):
+            val_node = limit_node.expression
+        elif isinstance(limit_node, exp.Fetch):
+            val_node = limit_node.args.get("count")
+        if isinstance(val_node, exp.Literal) and val_node.is_int:
+            try:
+                return int(val_node.this)
+            except (ValueError, TypeError):
+                return None
+        return None
+
+    @staticmethod
+    def _apply_limit_value(expr: exp.Expression, limit_val: int) -> exp.Expression:
+        """安全设置或覆盖查询 AST 顶层 LIMIT / FETCH 行数并保留 OFFSET 等其余子句."""
+        cloned = expr.copy()
+        limit_node = cloned.args.get("limit")
+        if isinstance(limit_node, exp.Limit):
+            limit_node.set("expression", exp.Literal.number(limit_val))
+            return cloned
+        if isinstance(limit_node, exp.Fetch):
+            limit_node.set("count", exp.Literal.number(limit_val))
+            return cloned
+        return cloned.limit(limit_val)
 
     @staticmethod
     def _unwrap_paren(node: exp.Expression | None) -> exp.Expression | None:
@@ -357,12 +580,16 @@ class ASTGuard:
         sql: str,
         dialect: str | None = None,
         strict_functions: bool = False,
+        policy: TableAccessPolicy | None = None,
+        default_schema: str | None = None,
     ) -> exp.Expression:
-        """内部方法：执行语法树解析、多语句拦截与纯只读性深度校验.
+        """内部方法：执行语法树解析、多语句拦截、纯只读性深度校验与表级访问策略检查.
 
         @param sql: 原始 SQL 文本
         @param dialect: 数据库方言标识（可选）
         @param strict_functions: 是否启用严格纯函数白名单模式（默认 False）
+        @param policy: 表级访问策略（可选）
+        @param default_schema: 连接默认 Schema（可选）
         @return: 校验合规的 AST 根表达式节点
         @throws SecurityViolationError: 违规时抛出
         """
@@ -373,7 +600,7 @@ class ASTGuard:
         norm_dialect = cls._normalize_dialect(dialect)
         try:
             expressions = sqlglot.parse(sql, read=norm_dialect)
-        except ParseError as exc:
+        except (ParseError, ValueError) as exc:
             raise SecurityViolationError(f"SQL 语法树解析失败: {exc}") from exc
 
         valid_expressions = [e for e in expressions if e is not None]
@@ -385,43 +612,17 @@ class ASTGuard:
 
         expr = valid_expressions[0]
 
+        # 1. 全链路高危函数与副作用函数校验
+        cls._check_dangerous_calls(
+            expr,
+            strict_functions=strict_functions,
+            context_label="只读查询",
+        )
+
         for node in expr.walk():
-            # 1. 深度检测锁读修饰符节点
+            # 2. 深度检测锁读修饰符节点
             if isinstance(node, exp.Lock):
                 raise SecurityViolationError(cls._LOCK_DISALLOWED_MESSAGE)
-
-            # 2. 深度检测高危系统函数与副作用函数（支持 package.func 复合调用解析）
-            if isinstance(node, (exp.Anonymous, exp.Func)):
-                raw_name, names = cls._resolve_call_names(node)
-
-                matched = names.intersection(cls._DANGEROUS_FUNCTIONS) or names.intersection(
-                    cls._DANGEROUS_PACKAGES
-                )
-                if matched:
-                    target = next(iter(matched))
-                    raise SecurityViolationError(
-                        f"只读查询中禁止调用具有副作用或高危系统函数（检测到高危函数或包调用: {target}）。"
-                        "💡 自愈指引：sql_query 仅支持安全只读数据探查，严禁在查询中调用涉及文件系统访问、大对象写操作、跨库执行或系统运维的高危函数。请在查询中剔除该调用，或仅查询常规业务数据表。"
-                    )
-
-                if strict_functions and raw_name not in cls._ALLOWED_PURE_FUNCTIONS:
-                    raise SecurityViolationError(
-                        f"严格函数模式已开启：禁止调用未在白名单中的函数（检测到函数: {raw_name}）。"
-                        "💡 自愈指引：当前服务运行在 --strict-functions 严格安全模式下，仅允许使用内置的纯标量、数学、字符串与聚合函数。"
-                    )
-
-            # 2.1 检测列式引擎表函数 (Table Functions, 如 file('/etc/passwd') / url(...))
-            if isinstance(node, exp.Table):
-                table_name = node.name.lower()
-                if table_name in cls._DANGEROUS_FUNCTIONS:
-                    alias = node.args.get("alias")
-                    if isinstance(node.this, (exp.Anonymous, exp.Func)) or (
-                        alias and getattr(alias, "columns", None)
-                    ):
-                        raise SecurityViolationError(
-                            f"只读查询中禁止调用具有副作用或高危系统函数（检测到高危函数或包调用: {table_name}）。"
-                            "💡 自愈指引：sql_query 仅支持安全只读查询，严禁通过表函数直接读取宿主机文件或外部网络资源。请改用已注册的物理业务表进行查询。"
-                        )
 
             # 3. 深度检测禁止的写入与 DDL 节点
             if isinstance(node, cls._FORBIDDEN_MUTATION_NODES):
@@ -463,8 +664,10 @@ class ASTGuard:
                 f"当前操作不是支持的只读查询语句（检测到语句类型: {root_name}）。"
             )
 
-        return expr
+        # 4. 表级与 Schema 级访问控制策略校验
+        cls._check_table_access_policy(expr, policy, default_schema=default_schema)
 
+        return expr
 
     @classmethod
     def validate_read_only(
@@ -472,17 +675,25 @@ class ASTGuard:
         sql: str,
         dialect: str | None = None,
         strict_functions: bool = False,
+        policy: TableAccessPolicy | None = None,
+        default_schema: str | None = None,
     ) -> str:
         """纯只读性验证（不追加 LIMIT，供 EXPLAIN 执行计划分析使用）.
 
         @param sql: 待校验的原始 SQL 文本
         @param dialect: 数据库方言标识（可选）
         @param strict_functions: 是否启用严格纯函数白名单模式（默认 False）
+        @param policy: 表级访问策略（可选）
+        @param default_schema: 连接默认 Schema（可选）
         @return: 经校验安全的原始 SQL 文本
         @throws SecurityViolationError: 包含写入操作、多语句拼接或语法错误时抛出
         """
         expr = cls._parse_and_validate_ast(
-            sql, dialect=dialect, strict_functions=strict_functions
+            sql,
+            dialect=dialect,
+            strict_functions=strict_functions,
+            policy=policy,
+            default_schema=default_schema,
         )
         norm_dialect = cls._normalize_dialect(dialect)
         return expr.sql(dialect=norm_dialect)
@@ -493,35 +704,151 @@ class ASTGuard:
         sql: str,
         dialect: str | None = None,
         strict_functions: bool = False,
+        policy: TableAccessPolicy | None = None,
+        default_schema: str | None = None,
     ) -> str:
-        """执行计划语句安全校验：剥离前置 EXPLAIN 修饰并强制内层只读性检验.
+        """执行计划语句安全校验：仅在 EXPLAIN 头部检查危险修饰符并强制内层只读性检验.
 
-        防范大模型意图误用 EXPLAIN ANALYZE 造成伴随真实写操作的严重安全漏洞。
+        防范大模型误用 EXPLAIN ANALYZE / EXPLAIN EXECUTE 造成伴随真实写操作的安全漏洞，
+        同时不误杀查询正文中的普通表名、列名或字符串字面量。
 
         @param sql: 待校验的原始 SQL 文本（允许带或不带 EXPLAIN 前缀）
         @param dialect: 数据库方言标识（可选）
         @param strict_functions: 是否启用严格纯函数白名单模式（默认 False）
+        @param policy: 表级访问策略（可选）
+        @param default_schema: 连接默认 Schema（可选）
         @return: 剥离修饰符后经 AST 只读校验的安全 SQL 文本
-        @throws SecurityViolationError: 包含 ANALYZE 修饰或底层非只读操作时抛出
+        @throws SecurityViolationError: 包含 ANALYZE/EXECUTE 修饰或底层非只读操作时抛出
         """
         stripped = sql.strip().rstrip(";")
         if not stripped:
             raise SecurityViolationError("SQL 查询语句不能为空。")
 
-        # 检查是否包含危险的 ANALYZE / EXECUTE 修饰符
-        if cls._DANGEROUS_EXPLAIN_MODIFIERS.search(stripped):
-            raise SecurityViolationError(
-                "EXPLAIN 语句中严禁包含 ANALYZE 或 EXECUTE 等修饰符，防范意外触发真实写入变更。"
+        inner_sql = stripped
+        if cls._EXPLAIN_LEADING_PATTERN.match(stripped):
+            paren_match = cls._EXPLAIN_PAREN_HEADER_PATTERN.match(stripped)
+            if paren_match:
+                header_part = paren_match.group("opts")
+                if cls._DANGEROUS_EXPLAIN_MODIFIERS.search(header_part):
+                    raise SecurityViolationError(
+                        "EXPLAIN 语句中严禁包含 ANALYZE 或 EXECUTE 等修饰符，防范意外触发真实写入变更。"
+                    )
+                inner_sql = paren_match.group("body").strip()
+            else:
+                kw_match = cls._EXPLAIN_KEYWORD_HEADER_PATTERN.match(stripped)
+                if kw_match:
+                    header_part = kw_match.group("header")
+                    if cls._DANGEROUS_EXPLAIN_MODIFIERS.search(header_part):
+                        raise SecurityViolationError(
+                            "EXPLAIN 语句中严禁包含 ANALYZE 或 EXECUTE 等修饰符，防范意外触发真实写入变更。"
+                        )
+                    inner_sql = kw_match.group("body").strip()
+                else:
+                    if cls._DANGEROUS_EXPLAIN_MODIFIERS.search(stripped):
+                        raise SecurityViolationError(
+                            "EXPLAIN 语句中严禁包含 ANALYZE 或 EXECUTE 等修饰符，防范意外触发真实写入变更。"
+                        )
+                    inner_sql = cls._EXPLAIN_PREFIX_PATTERN.sub("", stripped).strip()
+
+            if not inner_sql:
+                raise SecurityViolationError("EXPLAIN 语句缺少待分析的底层查询内容。")
+
+        return cls.validate_read_only(
+            inner_sql,
+            dialect=dialect,
+            strict_functions=strict_functions,
+            policy=policy,
+            default_schema=default_schema,
+        )
+
+    @classmethod
+    def prepare_query(
+        cls,
+        sql: str,
+        limit: int = 100,
+        max_rows: int | None = 1000,
+        dialect: str | None = None,
+        strict_functions: bool = False,
+        policy: TableAccessPolicy | None = None,
+        default_schema: str | None = None,
+    ) -> PreparedQuery:
+        """校验 SQL 查询安全性、应用行集硬顶夹紧，并生成含 +1 溢出探针的可执行 SQL.
+
+        @param sql: 待校验的原始 SQL 文本
+        @param limit: 缺省 LIMIT 时的默认截断行数（必须 >= 1）
+        @param max_rows: 服务端查询行集硬上限（None 或 <=0 表示不额外夹紧）
+        @param dialect: 数据库方言标识（可选）
+        @param strict_functions: 是否启用严格纯函数白名单模式
+        @param policy: 表级访问策略（可选）
+        @param default_schema: 连接默认 Schema（可选）
+        @return: PreparedQuery 结构体
+        """
+        if limit <= 0:
+            raise SecurityViolationError("limit 参数必须为正整数（>= 1）。")
+
+        expr = cls._parse_and_validate_ast(
+            sql,
+            dialect=dialect,
+            strict_functions=strict_functions,
+            policy=policy,
+            default_schema=default_schema,
+        )
+        norm_dialect = cls._normalize_dialect(dialect)
+        hard_cap = max_rows if (max_rows is not None and max_rows > 0) else None
+
+        existing_limit_node = expr.args.get("limit")
+        if existing_limit_node is None:
+            effective_limit = min(limit, hard_cap) if hard_cap is not None else limit
+            clamped = hard_cap is not None and limit > hard_cap
+            display_expr = cls._apply_limit_value(expr, effective_limit)
+            fetch_expr = cls._apply_limit_value(expr, effective_limit + 1)
+            return PreparedQuery(
+                sql=display_expr.sql(dialect=norm_dialect),
+                fetch_sql=fetch_expr.sql(dialect=norm_dialect),
+                effective_limit=effective_limit,
+                clamped=clamped,
+                auto_limited=True,
+                probe_overflow=True,
+                original_sql_limit=None,
             )
 
-        # 若包含前置 EXPLAIN 关键字，剥离后提取纯查询语句
-        inner_sql = cls._EXPLAIN_PREFIX_PATTERN.sub("", stripped).strip()
-        if not inner_sql:
-            raise SecurityViolationError("EXPLAIN 语句缺少待分析的底层查询内容。")
+        static_limit = cls._extract_static_limit(expr)
+        if static_limit is not None and hard_cap is not None and static_limit > hard_cap:
+            display_expr = cls._apply_limit_value(expr, hard_cap)
+            fetch_expr = cls._apply_limit_value(expr, hard_cap + 1)
+            return PreparedQuery(
+                sql=display_expr.sql(dialect=norm_dialect),
+                fetch_sql=fetch_expr.sql(dialect=norm_dialect),
+                effective_limit=hard_cap,
+                clamped=True,
+                auto_limited=False,
+                probe_overflow=True,
+                original_sql_limit=static_limit,
+            )
 
-        # 对内层真实查询执行严格 AST 只读性验证
-        return cls.validate_read_only(
-            inner_sql, dialect=dialect, strict_functions=strict_functions
+        # 非静态 LIMIT 表达式（如 LIMIT 5000+5000 或子查询）启用硬上限截断探针，防止绕过硬顶
+        if static_limit is None and hard_cap is not None:
+            rendered = expr.sql(dialect=norm_dialect)
+            return PreparedQuery(
+                sql=rendered,
+                fetch_sql=rendered,
+                effective_limit=hard_cap,
+                clamped=False,
+                auto_limited=False,
+                probe_overflow=True,
+                original_sql_limit=None,
+            )
+
+        rendered = expr.sql(dialect=norm_dialect)
+        effective_cap = static_limit if static_limit is not None else hard_cap
+        return PreparedQuery(
+            sql=rendered,
+            fetch_sql=rendered,
+            effective_limit=effective_cap,
+            clamped=False,
+            auto_limited=False,
+            probe_overflow=False,
+            original_sql_limit=static_limit,
         )
 
     @classmethod
@@ -531,36 +858,47 @@ class ASTGuard:
         limit: int = 100,
         dialect: str | None = None,
         strict_functions: bool = False,
+        max_rows: int | None = None,
+        policy: TableAccessPolicy | None = None,
+        default_schema: str | None = None,
     ) -> str:
-        """校验 SQL 查询的只读安全性，并在缺省时注入 LIMIT 截断限制.
+        """校验 SQL 查询的只读安全性，并在缺省或超出硬顶时注入/夹紧 LIMIT 截断限制.
 
         @param sql: 待校验的原始 SQL 文本
         @param limit: 默认追加的安全截断行数（默认 100）
         @param dialect: 数据库方言标识（可选）
         @param strict_functions: 是否启用严格纯函数白名单模式（默认 False）
+        @param max_rows: 可选服务端行集硬上限
+        @param policy: 表级访问策略（可选）
+        @param default_schema: 连接默认 Schema（可选）
         @return: 经 AST 重写且注入 LIMIT 的安全 SQL 语句
         @throws SecurityViolationError: 包含写入操作、多语句拼接或语法错误时抛出
         """
-        expr = cls._parse_and_validate_ast(
-            sql, dialect=dialect, strict_functions=strict_functions
+        prepared = cls.prepare_query(
+            sql,
+            limit=limit,
+            max_rows=max_rows,
+            dialect=dialect,
+            strict_functions=strict_functions,
+            policy=policy,
+            default_schema=default_schema,
         )
-
-        if expr.args.get("limit") is None:
-            expr = expr.limit(limit)
-
-        norm_dialect = cls._normalize_dialect(dialect)
-        return expr.sql(dialect=norm_dialect)
+        return prepared.sql
 
     @classmethod
     def validate_dml_statements(
         cls,
         statements: str | list[str],
         dialect: str | None = None,
+        policy: TableAccessPolicy | None = None,
+        default_schema: str | None = None,
     ) -> list[str]:
-        """校验单条或批量 DML 语句，并强制拦截缺少 WHERE 条件的 UPDATE/DELETE.
+        """校验单条或批量 DML 语句，强制拦截缺少 WHERE 条件、高危副作用函数及越权表访问.
 
         @param statements: 单条 SQL 或 SQL 语句列表
         @param dialect: 数据库方言标识（可选）
+        @param policy: 表级访问策略（可选）
+        @param default_schema: 连接默认 Schema（可选）
         @return: 经校验合规的 SQL 语句列表
         @throws SecurityViolationError: 语句缺少 WHERE 条件、非 DML 操作或语法错误时抛出
         """
@@ -579,7 +917,7 @@ class ASTGuard:
                 continue
             try:
                 exprs = sqlglot.parse(item, read=norm_dialect)
-            except ParseError as exc:
+            except (ParseError, ValueError) as exc:
                 raise SecurityViolationError(f"DML 语法树解析失败: {exc}") from exc
 
             valid = [e for e in exprs if e is not None]
@@ -602,6 +940,9 @@ class ASTGuard:
                     f"sql_dml 仅允许执行数据增删改操作 (INSERT/UPDATE/DELETE/MERGE)，"
                     f"检测到非法语句类型: {type(expr).__name__}。"
                 )
+
+            # 全链路高危函数与副作用函数校验（防借道 DML 读文件/系统执行）
+            cls._check_dangerous_calls(expr, strict_functions=False, context_label="DML 操作")
 
             # MERGE 语句专用守卫：校验 ON 关联条件非空且非恒真
             if isinstance(expr, exp.Merge):
@@ -644,6 +985,9 @@ class ASTGuard:
                             f"为防止灾难性全表误改或误删，{op} 语句的 WHERE 条件禁止为恒真表达式（如 1=1、true 等）！"
                         )
 
+            # 表级与 Schema 级访问控制策略校验
+            cls._check_table_access_policy(expr, policy, default_schema=default_schema)
+
         return [e.sql(dialect=norm_dialect) for e in parsed_exprs]
 
     @classmethod
@@ -651,11 +995,15 @@ class ASTGuard:
         cls,
         sql: str,
         dialect: str | None = None,
+        policy: TableAccessPolicy | None = None,
+        default_schema: str | None = None,
     ) -> str:
         """校验单条 DDL 结构定义语句的安全性与合法性.
 
         @param sql: 待校验的 DDL 语句
         @param dialect: 数据库方言标识（可选）
+        @param policy: 表级访问策略（可选）
+        @param default_schema: 连接默认 Schema（可选）
         @return: 经校验安全的 DDL SQL 语句
         @throws SecurityViolationError: 语句非 DDL、拼接多语句或语法错误时抛出
         """
@@ -666,7 +1014,7 @@ class ASTGuard:
         norm_dialect = cls._normalize_dialect(dialect)
         try:
             expressions = sqlglot.parse(sql, read=norm_dialect)
-        except ParseError as exc:
+        except (ParseError, ValueError) as exc:
             raise SecurityViolationError(f"DDL 语法树解析失败: {exc}") from exc
 
         valid_expressions = [e for e in expressions if e is not None]
@@ -683,9 +1031,15 @@ class ASTGuard:
                 f"检测到非法语句类型: {type(expr).__name__}。"
             )
 
+        # 全链路高危函数与副作用函数校验（防 CREATE TABLE AS SELECT pg_read_file(...)）
+        cls._check_dangerous_calls(expr, strict_functions=False, context_label="DDL 操作")
+
         for node in expr.walk():
             if isinstance(node, exp.Lock):
                 raise SecurityViolationError(cls._LOCK_DISALLOWED_MESSAGE)
+
+        # 表级与 Schema 级访问控制策略校验
+        cls._check_table_access_policy(expr, policy, default_schema=default_schema)
 
         return expr.sql(dialect=norm_dialect)
 

@@ -17,18 +17,32 @@ class SchemaFilter:
 
     # 各主流数据库常见系统保留模式（统一转小写匹配）
     _SYSTEM_SCHEMAS: ClassVar[set[str]] = {
-        # PostgreSQL / CockroachDB
+        # PostgreSQL / CockroachDB / Kingbase
         "pg_catalog",
         "pg_toast",
         "information_schema",
-        # MySQL / MariaDB
+        "sys_catalog",
+        # MySQL / MariaDB / TiDB
         "performance_schema",
         "mysql",
         "sys",
+        # ClickHouse
+        "system",
         # SQL Server
         "guest",
-        # Oracle
-        "system",
+        "db_owner",
+        "db_accessadmin",
+        "db_securityadmin",
+        "db_ddladmin",
+        "db_backupoperator",
+        "db_datareader",
+        "db_datawriter",
+        "db_denydatareader",
+        "db_denydatawriter",
+        # Oracle / 达梦 (DM)（system 已在上方列式/通用系统模式中包含）
+        "sysauditor",
+        "syssso",
+        "ctisys",
         "outln",
         "dbsnmp",
         "appqossys",

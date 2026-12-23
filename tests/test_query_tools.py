@@ -630,6 +630,83 @@ async def test_sql_query_does_not_pollute_pool_for_dml_and_ddl(tmp_path):
     registry.close_all()
 
 
+@pytest.mark.asyncio
+async def test_sql_query_hard_row_cap_and_exact_truncation():
+    """测试查询行集硬顶夹紧显式超大 LIMIT、精确 +1 截断判定及拒绝非法 limit <= 0."""
+    registry = ConnectionRegistry()
+    registry.register_url("sqlite:///:memory:", name="default")
+    engine = registry.get_engine("default")
+    with engine.begin() as conn:
+        conn.execute(text("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)"))
+        conn.execute(
+            text("INSERT INTO items (id, name) VALUES (:id, :name)"),
+            [{"id": i, "name": f"item_{i}"} for i in range(1, 11)],
+        )
+
+    server = MCPServer(name="test-hard-cap")
+    register_query_tools(server, registry, max_rows=5)
+
+    # 1. 显式 LIMIT 999999 被夹紧至 5 行并输出告警 + truncated=True
+    res = await server.call_tool("sql_query", {"sql": "SELECT * FROM items LIMIT 999999"})
+    data = res.structured_content
+    assert data["row_count"] == 5
+    assert data["truncated"] is True
+    assert data["warning"] is not None
+    assert "查询行集硬顶" in data["warning"]
+
+    # 2. 精确 +1 探针：恰好有 10 行且 max_rows=20、limit=10 时，不应误报 truncated=True
+    server2 = MCPServer(name="test-exact")
+    register_query_tools(server2, registry, max_rows=20)
+    res_exact = await server2.call_tool("sql_query", {"sql": "SELECT * FROM items", "limit": 10})
+    assert res_exact.structured_content["row_count"] == 10
+    assert res_exact.structured_content["truncated"] is False
+
+    # 3. 非法 limit <= 0 必须报错
+    with pytest.raises(ToolError) as exc_info:
+        await server.call_tool("sql_query", {"sql": "SELECT * FROM items", "limit": 0})
+    assert "正整数" in str(exc_info.value)
+
+    # 4. SQL 显式 LIMIT 0 返回 0 行不误转硬上限
+    res_zero = await server.call_tool("sql_query", {"sql": "SELECT * FROM items LIMIT 0"})
+    assert res_zero.structured_content["row_count"] == 0
+    assert res_zero.structured_content["truncated"] is False
+
+    # 5. 非静态表达式 LIMIT 3 + 5 仍被 max_rows=5 物理截断并告警
+    res_expr = await server.call_tool("sql_query", {"sql": "SELECT * FROM items LIMIT 3 + 5"})
+    assert res_expr.structured_content["row_count"] == 5
+    assert res_expr.structured_content["truncated"] is True
+    assert "查询行集硬顶" in (res_expr.structured_content["warning"] or "")
+
+
+@pytest.mark.asyncio
+async def test_sql_query_native_sqlite_timeout_and_error_sanitization():
+    """测试 SQLite 原生超时中断真实生效与 SQLAlchemyError 敏感字面量脱敏."""
+    registry = ConnectionRegistry()
+    registry.register_url("sqlite:///:memory:", name="default")
+    server = MCPServer(name="test-timeout-sanitize")
+    register_query_tools(server, registry)
+
+    # 1. 真实超长递归查询被原生 progress_handler 中断并转换为友好超时 ToolError
+    heavy_sql = (
+        "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 5000000) "
+        "SELECT SUM(x) FROM cnt"
+    )
+    with pytest.raises(ToolError) as exc_info:
+        await server.call_tool("sql_query", {"sql": heavy_sql, "timeout": 0.05})
+    assert "超时" in str(exc_info.value)
+
+    # 2. 执行报错中的敏感字面量在返回给客户端前被脱敏净化
+    with pytest.raises(ToolError) as err_exc:
+        await server.call_tool(
+            "sql_query",
+            {"sql": "SELECT * FROM no_such_tbl WHERE password = 'SuperSecretPassword99' AND phone = '13812345678'"},
+        )
+    err_text = str(err_exc.value)
+    assert "SuperSecretPassword99" not in err_text
+    assert "13812345678" not in err_text
+
+
+
 
 
 

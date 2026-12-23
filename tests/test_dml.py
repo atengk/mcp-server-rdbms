@@ -43,9 +43,15 @@ def dml_env(tmp_path: Path):
     audit_file = tmp_path / "audit.log"
     audit = AuditLogger(log_file=str(audit_file))
 
-    def make_server(allow_dml: bool = False):
+    def make_server(allow_dml: bool = False, max_affected_rows: int | None = None):
         server = MCPServer(name="test-server")
-        register_dml_tools(server, registry, allow_dml=allow_dml, audit=audit)
+        register_dml_tools(
+            server,
+            registry,
+            allow_dml=allow_dml,
+            audit=audit,
+            max_affected_rows=max_affected_rows,
+        )
         return server
 
     return make_server, registry, audit_file
@@ -237,9 +243,9 @@ async def test_sql_dml_slow_operation_warning(dml_env):
 
 @pytest.mark.asyncio
 async def test_sql_dml_large_affected_rows_warning(dml_env):
-    """测试 sql_dml 影响行数大于 1000 时提示分批提交."""
+    """测试在放宽熔断上限后，sql_dml 影响行数大于 1000 时提示分批提交."""
     make_server, registry, _ = dml_env
-    server = make_server(allow_dml=True)
+    server = make_server(allow_dml=True, max_affected_rows=2000)
 
     # 批量插入 1005 条数据
     engine = registry.get_engine("default")
@@ -257,5 +263,141 @@ async def test_sql_dml_large_affected_rows_warning(dml_env):
     assert data["rows_affected"] > 1000
     assert data["warning"] is not None
     assert "当前变更影响行数较大" in data["warning"]
+
+
+@pytest.mark.asyncio
+async def test_sql_dml_dry_run_rolls_back_and_still_requires_permission(dml_env):
+    """测试变更演练模式 (dry_run=True) 测算精确影响行数后强制回滚，且仍受 --allow-dml 约束."""
+    make_server, registry, audit_file = dml_env
+
+    # 1. 未开启 --allow-dml 时 dry_run=True 依然被拦截
+    ro_server = make_server(allow_dml=False)
+    with pytest.raises(ToolError) as exc_ro:
+        await ro_server.call_tool(
+            "sql_dml",
+            {"sql": "UPDATE products SET price = 99.0 WHERE id = 1", "dry_run": True},
+        )
+    assert "只读模式保护" in str(exc_ro.value)
+
+    # 2. 开启 --allow-dml 时演练执行并无条件回滚
+    rw_server = make_server(allow_dml=True)
+    res = await rw_server.call_tool(
+        "sql_dml",
+        {"sql": "UPDATE products SET price = 99.0 WHERE id = 1", "dry_run": True},
+    )
+    data = res.structured_content
+    assert data["success"] is True
+    assert data["dry_run"] is True
+    assert data["committed"] is False
+    assert data["rows_affected"] == 1
+
+    # 数据库真实值未被修改
+    engine = registry.get_engine("default")
+    with engine.connect() as conn:
+        assert conn.execute(text("SELECT price FROM products WHERE id = 1")).scalar() == 5.0
+
+    # 审计流水记录了 dry_run=True
+    last_entry = json.loads(audit_file.read_text(encoding="utf-8").strip().splitlines()[-1])
+    assert last_entry["dry_run"] is True
+    assert last_entry["status"] == "SUCCESS"
+
+
+@pytest.mark.asyncio
+async def test_sql_dml_max_affected_rows_circuit_breaker_rolls_back(dml_env):
+    """测试变更行数熔断器超限时全量自动回滚并记录含实际行数的 FAILED 审计."""
+    make_server, registry, audit_file = dml_env
+    server = make_server(allow_dml=True, max_affected_rows=5)
+
+    engine = registry.get_engine("default")
+    with engine.begin() as conn:
+        conn.execute(
+            text("INSERT INTO products (id, name, price) VALUES (:id, :name, :price)"),
+            [{"id": i, "name": f"p_{i}", "price": 1.0} for i in range(10, 20)],
+        )
+
+    with pytest.raises(ToolError) as exc_info:
+        await server.call_tool(
+            "sql_dml",
+            {"sql": "UPDATE products SET price = 88.0 WHERE id >= 10"},
+        )
+    assert "变更行数熔断保护" in str(exc_info.value)
+
+    # 确认事务已全量回滚
+    with engine.connect() as conn:
+        updated_cnt = conn.execute(text("SELECT COUNT(*) FROM products WHERE price = 88.0")).scalar()
+        assert updated_cnt == 0
+
+    last_entry = json.loads(audit_file.read_text(encoding="utf-8").strip().splitlines()[-1])
+    assert last_entry["status"] == "FAILED"
+    assert last_entry["rows_affected"] == 10
+
+
+@pytest.mark.asyncio
+async def test_sql_dml_unknown_db_wrapped_in_tool_error_and_audited(dml_env):
+    """测试传入不存在的 db 别名时规范抛出 ToolError 并记入失败审计（且耗时保留两位小数）."""
+    make_server, _, audit_file = dml_env
+    server = make_server(allow_dml=True)
+
+    with pytest.raises(ToolError) as exc_info:
+        await server.call_tool(
+            "sql_dml",
+            {"sql": "UPDATE products SET price = 1.0 WHERE id = 1", "db": "ghost_db"},
+        )
+    assert "ghost_db" in str(exc_info.value)
+
+    last_entry = json.loads(audit_file.read_text(encoding="utf-8").strip().splitlines()[-1])
+    assert last_entry["status"] == "FAILED"
+    assert last_entry["db"] == "ghost_db"
+    assert last_entry["duration_ms"] == round(last_entry["duration_ms"], 2)
+
+
+@pytest.mark.asyncio
+async def test_sql_dml_yaml_per_db_max_affected_rows_and_no_ghost_commit(tmp_path: Path):
+    """验证单库 YAML max_affected_rows 覆写生效及超时取消信号阻断幽灵提交."""
+    import threading
+
+    from atengk_mcp_server_rdbms.core.exceptions import QueryTimeoutError
+    from atengk_mcp_server_rdbms.server import create_server
+    from atengk_mcp_server_rdbms.tools.sql_dml import _execute_dml_sync
+
+    db_file = tmp_path / "strict.db"
+    cfg_file = tmp_path / "conns.yaml"
+    cfg_file.write_text(
+        f"""
+default: strict_db
+connections:
+  strict_db:
+    url: "sqlite:///{db_file.as_posix()}"
+    read_only: false
+    max_affected_rows: 1
+""",
+        encoding="utf-8",
+    )
+    reg = ConnectionRegistry.from_file(cfg_file, max_affected_rows=1000)
+    eng = reg.get_engine("strict_db")
+    with eng.begin() as conn:
+        conn.execute(text("CREATE TABLE t (id INT PRIMARY KEY, v INT)"))
+        conn.execute(text("INSERT INTO t VALUES (1, 1), (2, 1)"))
+
+    # 通过 create_server 不传覆盖值时，YAML 的 max_affected_rows=1 必须生效
+    server = create_server(reg, allow_dml=True)
+    with pytest.raises(ToolError) as exc_info:
+        await server.call_tool("sql_dml", {"sql": "UPDATE t SET v = 9 WHERE id >= 1"})
+    assert "变更行数熔断保护" in str(exc_info.value)
+
+    # 取消信号已置位时禁止提交，杜绝幽灵提交
+    cancel_evt = threading.Event()
+    cancel_evt.set()
+    with pytest.raises(QueryTimeoutError):
+        _execute_dml_sync(
+            eng,
+            ["UPDATE t SET v = 99 WHERE id = 1"],
+            cancelled_event=cancel_evt,
+        )
+    with eng.connect() as conn:
+        assert conn.execute(text("SELECT v FROM t WHERE id = 1")).scalar() == 1
+    reg.close_all()
+
+
 
 

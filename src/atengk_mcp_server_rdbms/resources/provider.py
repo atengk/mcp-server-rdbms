@@ -95,11 +95,12 @@ def register_resources(
                 "tables": [],
             }
         except SQLAlchemyError as exc:
-            logger.warning("获取数据库 %s 模式资源失败: %s", db, exc)
+            clean_err = registry.sanitize_error_for_db(str(exc), db)
+            logger.warning("获取数据库 %s 模式资源失败: %s", db, clean_err)
             payload = {
                 "db": db,
                 "status": "error",
-                "error": f"数据库连接不可达或探查失败: {exc}",
+                "error": f"数据库连接不可达或探查失败: {clean_err}",
                 "schema": None,
                 "total_tables": 0,
                 "tables": [],

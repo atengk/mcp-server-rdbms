@@ -407,6 +407,64 @@ def test_get_max_text_length_and_config():
     assert cfg_override.max_text_length == 4096
 
 
+def test_resolve_runtime_config_hardening_and_pool_vars():
+    """测试新增查询硬顶、超时、熔断行数、连接池、单库只读、ACL 与边缘认证环境变量解析."""
+    import argparse
+
+    env = {
+        "MCP_RDBMS_MAX_ROWS": "500",
+        "MCP_RDBMS_DEFAULT_TIMEOUT": "45.5",
+        "MCP_RDBMS_MAX_AFFECTED_ROWS": "200",
+        "MCP_RDBMS_POOL_SIZE": "8",
+        "MCP_RDBMS_MAX_OVERFLOW": "16",
+        "MCP_RDBMS_POOL_TIMEOUT": "20",
+        "MCP_RDBMS_POOL_RECYCLE": "1200",
+        "MCP_RDBMS_CONNECT_TIMEOUT": "5",
+        "MCP_RDBMS_READONLY_DBS": "Prod, Analytics",
+        "MCP_RDBMS_ALLOWED_SCHEMAS": "public, sales",
+        "MCP_RDBMS_DENIED_SCHEMAS": "hr_secret",
+        "MCP_RDBMS_ALLOWED_TABLES": "orders*, users",
+        "MCP_RDBMS_DENIED_TABLES": "*_audit",
+        "MCP_RDBMS_REQUIRE_AUTH": "true",
+        "MCP_RDBMS_ALLOW_QUERY_TOKEN": "false",
+    }
+    cfg = resolve_runtime_config(args=None, env=env)
+    assert cfg.max_rows == 500
+    assert cfg.default_timeout == 45.5
+    assert cfg.max_affected_rows == 200
+    assert cfg.pool_size == 8
+    assert cfg.max_overflow == 16
+    assert cfg.pool_timeout == 20
+    assert cfg.pool_recycle == 1200
+    assert cfg.connect_timeout == 5
+    assert cfg.readonly_dbs == ("prod", "analytics")
+    assert cfg.allowed_schemas == ("public", "sales")
+    assert cfg.denied_schemas == ("hr_secret",)
+    assert cfg.allowed_tables == ("orders*", "users")
+    assert cfg.denied_tables == ("*_audit",)
+    assert cfg.require_auth is True
+    assert cfg.allow_query_token is False
+
+    # 验证 CLI 参数覆盖环境变量
+    args = argparse.Namespace(
+        max_rows=250,
+        default_timeout=15.0,
+        max_affected_rows=50,
+        require_auth=True,
+        no_query_token=True,
+    )
+    cfg_cli = resolve_runtime_config(
+        args=args,
+        env={"MCP_RDBMS_MAX_ROWS": "999", "MCP_RDBMS_ALLOW_QUERY_TOKEN": "true"},
+    )
+    assert cfg_cli.max_rows == 250
+    assert cfg_cli.default_timeout == 15.0
+    assert cfg_cli.max_affected_rows == 50
+    assert cfg_cli.require_auth is True
+    assert cfg_cli.allow_query_token is False
+
+
+
 
 
 

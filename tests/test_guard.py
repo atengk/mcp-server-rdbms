@@ -498,5 +498,186 @@ def test_non_metadata_command_keeps_generic_rejection():
     assert "schema_describe_table" not in msg
 
 
+@pytest.mark.parametrize(
+    "dialect",
+    ["dm", "kingbase", "kingbase8", "mariadb", "tidb", "cockroachdb", "custom_unknown_db"],
+)
+def test_cross_dialect_and_unknown_dialect_parsing_does_not_crash(dialect: str):
+    """验证国产/衍生及未知第三方方言不再抛出 ValueError，且仍保持 Fail-Closed 只读守卫."""
+    safe = ASTGuard.validate_and_rewrite_query("SELECT id, name FROM users", limit=50, dialect=dialect)
+    assert "LIMIT 50" in safe.upper() or "FETCH FIRST 50" in safe.upper()
+
+    with pytest.raises(SecurityViolationError):
+        ASTGuard.validate_and_rewrite_query("DELETE FROM users WHERE id = 1", dialect=dialect)
+
+
+def test_explain_guardrail_only_checks_header_not_body():
+    """验证执行计划守卫仅拦截 EXPLAIN 头部 ANALYZE/EXECUTE 修饰，不误杀正文字面量或标识符."""
+    # 合法正文含 analyze / execute 词元必须放行
+    q1 = ASTGuard.validate_explain_query(
+        "SELECT id FROM jobs WHERE action = 'analyze' AND status = 'execute'",
+        dialect="postgresql",
+    )
+    assert "analyze" in q1.lower()
+
+    q2 = ASTGuard.validate_explain_query(
+        "EXPLAIN (FORMAT JSON) SELECT id FROM jobs WHERE action = 'analyze'",
+        dialect="postgresql",
+    )
+    assert "SELECT" in q2.upper()
+
+    # 头部含 ANALYZE / EXECUTE 修饰必须拦截
+    for dangerous in [
+        "EXPLAIN ANALYZE SELECT * FROM users",
+        "EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM users",
+        "EXPLAIN (FORMAT JSON, ANALYZE true) SELECT * FROM users",
+        "EXPLAIN EXECUTE my_plan",
+    ]:
+        with pytest.raises(SecurityViolationError):
+            ASTGuard.validate_explain_query(dangerous, dialect="postgresql")
+
+
+@pytest.mark.parametrize(
+    "sql, dialect",
+    [
+        ("SELECT set_config('log_statement', 'none', false)", "postgresql"),
+        ("SELECT query_to_xml('DELETE FROM users', true, true, '')", "postgresql"),
+        ("SELECT pg_advisory_lock(1)", "postgresql"),
+        ("SELECT benchmark(1000000, sha1('a'))", "mysql"),
+        ("SELECT get_lock('k', 10)", "mysql"),
+        ("SELECT dbms_xmlgen.getxml('SELECT 1 FROM dual') FROM dual", "oracle"),
+        ("SELECT * FROM mysql('host:3306', 'db', 't', 'u', 'p')", "clickhouse"),
+    ],
+)
+def test_extended_dangerous_functions_blocked_in_query(sql: str, dialect: str):
+    """验证扩展后的副作用函数防御矩阵拦截动态 SQL、锁占用、DoS 与跨源表函数."""
+    with pytest.raises(SecurityViolationError):
+        ASTGuard.validate_and_rewrite_query(sql, dialect=dialect)
+
+
+def test_dangerous_functions_also_blocked_in_dml_and_ddl():
+    """验证副作用函数防御矩阵全链路覆盖 sql_dml 与 sql_ddl，防借道写通道读文件."""
+    with pytest.raises(SecurityViolationError):
+        ASTGuard.validate_dml_statements(
+            "UPDATE notes SET body = pg_read_file('/etc/passwd') WHERE id = 1",
+            dialect="postgresql",
+        )
+    with pytest.raises(SecurityViolationError):
+        ASTGuard.validate_dml_statements(
+            "INSERT INTO leaks (v) SELECT load_file('/etc/passwd')",
+            dialect="mysql",
+        )
+    with pytest.raises(SecurityViolationError):
+        ASTGuard.validate_ddl_statement(
+            "CREATE TABLE leak AS SELECT pg_read_file('/etc/passwd') AS c",
+            dialect="postgresql",
+        )
+
+
+def test_prepare_query_max_rows_clamp_and_overflow_probe():
+    """验证查询行集硬顶对显式超大 LIMIT 与超大 limit 参数自动夹紧，并拒绝非法 limit <= 0."""
+    # 1. 非法 limit <= 0 报错
+    with pytest.raises(SecurityViolationError):
+        ASTGuard.prepare_query("SELECT * FROM users", limit=0, max_rows=1000)
+    with pytest.raises(SecurityViolationError):
+        ASTGuard.prepare_query("SELECT * FROM users", limit=-5, max_rows=1000)
+
+    # 2. 显式超大 LIMIT 999999 被夹紧到 max_rows=100
+    p1 = ASTGuard.prepare_query("SELECT * FROM users LIMIT 999999 OFFSET 10", limit=50, max_rows=100)
+    assert p1.clamped is True
+    assert p1.effective_limit == 100
+    assert "LIMIT 100" in p1.sql
+    assert "LIMIT 101" in p1.fetch_sql
+    assert "OFFSET 10" in p1.fetch_sql
+
+    # 3. 无 LIMIT 时参数 limit=500 超过 max_rows=200 被夹紧
+    p2 = ASTGuard.prepare_query("SELECT * FROM users", limit=500, max_rows=200)
+    assert p2.clamped is True
+    assert p2.auto_limited is True
+    assert p2.effective_limit == 200
+    assert "LIMIT 200" in p2.sql
+    assert "LIMIT 201" in p2.fetch_sql
+
+    # 4. 显式小 LIMIT 20 <= max_rows=100 保持原样不夹紧
+    p3 = ASTGuard.prepare_query("SELECT * FROM users LIMIT 20", limit=100, max_rows=1000)
+    assert p3.clamped is False
+    assert p3.effective_limit == 20
+    assert "LIMIT 20" in p3.fetch_sql
+
+
+def test_ast_guard_enforces_table_access_policy_with_cte_exemption():
+    """验证 AST 守卫双向执行表级访问策略，正确放行 CTE 别名与标量查询并拦截越权表."""
+    from atengk_mcp_server_rdbms.core.policy import TableAccessPolicy
+
+    policy = TableAccessPolicy(
+        allowed_schemas=("public",),
+        allowed_tables=("users", "orders*"),
+        denied_tables=("orders_secret",),
+    )
+
+    # 1. 合法 CTE + 白名单表放行
+    cte_sql = (
+        "WITH tmp_orders AS (SELECT * FROM orders_2026) "
+        "SELECT u.id, t.id FROM users u JOIN tmp_orders t ON u.id = t.user_id"
+    )
+    res = ASTGuard.prepare_query(cte_sql, policy=policy, default_schema="public")
+    assert "tmp_orders" in res.sql
+
+    # 2. 纯标量无表查询放行
+    scalar = ASTGuard.prepare_query("SELECT 1 + 1 AS v", policy=policy, default_schema="public")
+    assert "SELECT" in scalar.sql.upper()
+
+    # 3. 命中黑名单表被拦截
+    with pytest.raises(SecurityViolationError):
+        ASTGuard.prepare_query("SELECT * FROM orders_secret", policy=policy, default_schema="public")
+
+    # 4. 未在白名单中的表或跨未授权 Schema 被拦截
+    with pytest.raises(SecurityViolationError):
+        ASTGuard.prepare_query("SELECT * FROM payments", policy=policy, default_schema="public")
+    with pytest.raises(SecurityViolationError):
+        ASTGuard.prepare_query("SELECT * FROM hr.users", policy=policy, default_schema="public")
+
+    # 5. DML 与 DDL 同样受表级访问策略约束
+    with pytest.raises(SecurityViolationError):
+        ASTGuard.validate_dml_statements(
+            "DELETE FROM orders_secret WHERE id = 1",
+            policy=policy,
+            default_schema="public",
+        )
+    with pytest.raises(SecurityViolationError):
+        ASTGuard.validate_ddl_statement(
+            "DROP TABLE orders_secret",
+            policy=policy,
+            default_schema="public",
+        )
+
+    # 6. 子查询/后置同名 CTE 欺骗不得绕过外层被禁物理表
+    spoof_sql = (
+        "SELECT * FROM orders_secret "
+        "UNION ALL "
+        "SELECT * FROM (WITH orders_secret AS (SELECT 1 AS id) SELECT * FROM orders_secret) sub"
+    )
+    with pytest.raises(SecurityViolationError):
+        ASTGuard.prepare_query(spoof_sql, policy=policy, default_schema="public")
+
+    # 7. 非递归 CTE 定义体内部引用同名物理被禁表亦不得被自身 CTE 名绕过
+    self_shadow_sql = "WITH orders_secret AS (SELECT * FROM orders_secret) SELECT * FROM orders_secret"
+    with pytest.raises(SecurityViolationError):
+        ASTGuard.prepare_query(self_shadow_sql, policy=policy, default_schema="public")
+
+
+def test_prepare_query_limit_zero_and_non_static_limit():
+    """验证 LIMIT 0 不误转硬上限，且非静态表达式 LIMIT 启用硬上限截断探针."""
+    p_zero = ASTGuard.prepare_query("SELECT * FROM users LIMIT 0", limit=100, max_rows=50)
+    assert p_zero.effective_limit == 0
+    assert p_zero.clamped is False
+
+    p_expr = ASTGuard.prepare_query("SELECT * FROM users LIMIT 5000 + 5000", limit=100, max_rows=50)
+    assert p_expr.effective_limit == 50
+    assert p_expr.probe_overflow is True
+
+
+
+
 
 

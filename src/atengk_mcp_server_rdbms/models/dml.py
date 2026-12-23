@@ -24,6 +24,8 @@ class DmlResult:
     db: str = ""
     warning: str | None = None
     message: str = "执行成功"
+    dry_run: bool = False
+    committed: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         """转换为标准字典载荷."""

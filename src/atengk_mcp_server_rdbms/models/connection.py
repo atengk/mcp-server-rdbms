@@ -26,6 +26,16 @@ class ConnectionProfile:
     is_default: bool = False
     mask_enabled: bool | None = None
     mask_columns: tuple[str, ...] = ()
+    pool_size: int | None = None
+    max_overflow: int | None = None
+    pool_timeout: int | None = None
+    pool_recycle: int | None = None
+    connect_timeout: int | None = None
+    max_affected_rows: int | None = None
+    allowed_schemas: tuple[str, ...] = ()
+    denied_schemas: tuple[str, ...] = ()
+    allowed_tables: tuple[str, ...] = ()
+    denied_tables: tuple[str, ...] = ()
 
     @property
     def masked_url(self) -> str:
@@ -33,10 +43,15 @@ class ConnectionProfile:
         try:
             return make_url(self.url).render_as_string(hide_password=True)
         except (ArgumentError, ValueError):
-            # 降级防御：通过正则匹配对 URL 密码部分执行强制掩码脱敏，杜绝明文凭据泄露
+            # 降级防御：贪婪匹配同令牌内最后一个 @ 之前的全部密码字符（兼容密码含 / 或 @），杜绝明文凭据泄露
             import re
+
             if "@" in self.url and "://" in self.url:
-                return re.sub(r"://([^:]+):([^@]+)@", r"://\1:***@", self.url)
+                return re.sub(
+                    r"([a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]+):([^\s]+)@",
+                    r"\1:***@",
+                    self.url,
+                )
             return self.url
 
     @property

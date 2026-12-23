@@ -145,3 +145,59 @@ def test_dialect_readonly_adapter_graceful_degradation(monkeypatch):
     applied = DialectReadOnlyAdapter.apply_readonly(mock_conn, "unsupported_db")
     assert applied is False
 
+
+def test_dialect_timeout_adapter_sqlite_real_interrupt():
+    """验证 SQLite 原生 progress_handler 在真实内存库中真正中断超长递归慢查询并正确复位."""
+    from atengk_mcp_server_rdbms.core.dialect import DialectTimeoutAdapter
+
+    engine = create_engine("sqlite:///:memory:")
+    # 构造百万步递归计算 CTE 模拟 CPU 密集慢查询
+    heavy_sql = (
+        "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 5000000) "
+        "SELECT SUM(x) FROM cnt"
+    )
+    with engine.connect() as conn:
+        handle = DialectTimeoutAdapter.apply_timeout(conn, "sqlite", 0.05)
+        assert handle.applied is True
+        try:
+            with pytest.raises(OperationalError) as exc_info:
+                conn.execute(text(heavy_sql)).fetchall()
+            assert DialectTimeoutAdapter.is_timeout_exception(exc_info.value) is True
+        finally:
+            DialectTimeoutAdapter.restore_timeout(conn, handle)
+
+        # 复位后正常查询应畅通无阻
+        assert conn.execute(text("SELECT 42")).scalar() == 42
+
+
+def test_dialect_timeout_adapter_sql_dispatch_and_fallback():
+    """验证 PostgreSQL/MySQL/MariaDB 超时语句下发与未知方言优雅降级."""
+    from atengk_mcp_server_rdbms.core.dialect import DialectTimeoutAdapter
+
+    # PostgreSQL 使用事务级 SET LOCAL statement_timeout（无需显式 reset SQL）
+    pg_conn = MagicMock()
+    pg_conn.closed = False
+    pg_conn.invalidated = False
+    h_pg = DialectTimeoutAdapter.apply_timeout(pg_conn, "postgresql", 2.5)
+    assert h_pg.applied is True
+    executed_pg = str(pg_conn.execute.call_args[0][0])
+    assert "SET LOCAL statement_timeout = 2500" in executed_pg
+    DialectTimeoutAdapter.restore_timeout(pg_conn, h_pg)
+
+    # MySQL 只读使用 SET SESSION max_execution_time 并在复位时清零
+    my_conn = MagicMock()
+    my_conn.closed = False
+    my_conn.invalidated = False
+    h_my = DialectTimeoutAdapter.apply_timeout(my_conn, "mysql", 3.0, is_read_only=True)
+    assert h_my.applied is True
+    assert "max_execution_time = 3000" in str(my_conn.execute.call_args[0][0])
+    DialectTimeoutAdapter.restore_timeout(my_conn, h_my)
+    assert "max_execution_time = 0" in str(my_conn.execute.call_args[0][0])
+
+    # 未知方言优雅降级
+    unk_conn = MagicMock()
+    h_unk = DialectTimeoutAdapter.apply_timeout(unk_conn, "exotic_db", 5.0)
+    assert h_unk.applied is False
+    unk_conn.execute.assert_not_called()
+
+

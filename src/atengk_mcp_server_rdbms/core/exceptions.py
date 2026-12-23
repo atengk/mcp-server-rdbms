@@ -71,5 +71,23 @@ class QueryTimeoutError(RdbmsMcpError):
     """
 
 
+class AffectedRowsLimitExceededError(RdbmsMcpError):
+    """DML 原子变更影响行数超出服务端熔断上限异常.
+
+    @author Ateng
+    @since 2026-12-23
+    """
+
+    def __init__(self, rows_affected: int, max_affected_rows: int) -> None:
+        self.rows_affected = rows_affected
+        self.max_affected_rows = max_affected_rows
+        super().__init__(
+            f"变更行数熔断保护：本次原子变更累计影响 {rows_affected} 行，"
+            f"已超过服务端允许的最大影响行数上限 ({max_affected_rows} 行)，事务已全量自动回滚。"
+            "💡 自愈指引：请缩小 WHERE 过滤范围、分批次执行变更，或先使用 dry_run=True 预估受影响行数；"
+            "若确需大批量变更，请联系管理员调整 MCP_RDBMS_MAX_AFFECTED_ROWS 配置。"
+        )
+
+
 class ConfigurationError(RdbmsMcpError):
     """服务配置错误或连接串解析异常."""
