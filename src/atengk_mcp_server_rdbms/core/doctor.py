@@ -24,7 +24,9 @@ from sqlalchemy.exc import ArgumentError
 
 from atengk_mcp_server_rdbms.core.connection import ConnectionRegistry
 from atengk_mcp_server_rdbms.core.dialect import DialectRegistry
+from atengk_mcp_server_rdbms.core.env import is_loopback_host
 from atengk_mcp_server_rdbms.core.exceptions import DriverMissingError
+from atengk_mcp_server_rdbms.core.masker import DynamicDataMasker
 from atengk_mcp_server_rdbms.models.config import ServerRuntimeConfig
 from atengk_mcp_server_rdbms.models.connection import ConnectionProfile
 
@@ -390,12 +392,13 @@ class DoctorDiagnostic:
                         )
                     )
                 except (ArgumentError, ValueError) as err:
+                    safe_err = DynamicDataMasker.sanitize_error_text(str(err), mask_enabled=True)
                     items.append(
                         EnvCheckItem(
                             name="单库连接串语法合法性",
                             status="fail",
-                            message=f"单库连接串解析失败: {err}",
-                            masked_value=self.config.db_url,
+                            message=f"单库连接串解析失败: {safe_err}",
+                            masked_value=mask_sensitive_url(self.config.db_url),
                         )
                     )
 
@@ -404,12 +407,13 @@ class DoctorDiagnostic:
                     try:
                         make_url(url)
                     except (ArgumentError, ValueError) as err:
+                        safe_err = DynamicDataMasker.sanitize_error_text(str(err), mask_enabled=True)
                         items.append(
                             EnvCheckItem(
                                 name=f"多库别名 [{alias}] 语法合法性",
                                 status="fail",
-                                message=f"连接串解析失败: {err}",
-                                masked_value=url,
+                                message=f"连接串解析失败: {safe_err}",
+                                masked_value=mask_sensitive_url(url),
                             )
                         )
 
@@ -429,27 +433,80 @@ class DoctorDiagnostic:
                 )
 
             # 检查 HTTP/SSE 访问令牌门禁安全状态
+            is_remote_transport = self.config.transport in {"sse", "streamable-http"}
+            is_non_loopback = not is_loopback_host(self.config.host)
             if self.config.auth_token:
                 masked_tok = (
                     self.config.auth_token[:2] + "***" + self.config.auth_token[-2:]
                     if len(self.config.auth_token) >= 4
                     else "***"
                 )
+                query_hint = (
+                    "（允许 URL Query ?token= 传参；生产环境建议设 MCP_RDBMS_ALLOW_QUERY_TOKEN=false 仅限头部传递）"
+                    if self.config.allow_query_token
+                    else "（仅允许 Authorization: Bearer 头部传参，已禁用 Query 令牌）"
+                )
                 items.append(
                     EnvCheckItem(
                         name="HTTP/SSE 访问令牌门禁",
                         status="ok",
-                        message="已启用 Bearer Token 访问令牌安全门禁，未授权请求将被自动拦截。",
+                        message=f"已启用 Bearer Token 访问令牌安全门禁，未授权请求将被自动拦截{query_hint}。",
                         masked_value=masked_tok,
                     )
                 )
-            elif self.config.transport in {"sse", "streamable-http"}:
+            elif is_remote_transport:
+                if is_non_loopback and (self.config.allow_dml or self.config.allow_ddl):
+                    msg = (
+                        f"高危警示：远端协议监听非回环地址 ({self.config.host}) 且开启了写权限 (DML/DDL) 却未配置访问令牌！"
+                        "请立即配置 MCP_RDBMS_AUTH_TOKEN 并启用 MCP_RDBMS_REQUIRE_AUTH=true。"
+                    )
+                elif is_non_loopback:
+                    msg = (
+                        f"当前网络协议监听非回环地址 ({self.config.host}) 且处于无凭据访问状态。"
+                        "建议配置 MCP_RDBMS_AUTH_TOKEN 或在前置反向代理网关实施认证加固。"
+                    )
+                else:
+                    msg = "当前网络协议处于无凭据直接访问状态。建议配置 MCP_RDBMS_AUTH_TOKEN 或挂载前置反向代理网关实施认证加固。"
                 items.append(
                     EnvCheckItem(
                         name="HTTP/SSE 访问令牌门禁",
                         status="warn",
-                        message="当前网络协议处于无凭据直接访问状态。建议配置 MCP_RDBMS_AUTH_TOKEN 或挂载前置反向代理网关实施认证加固。",
+                        message=msg,
                         masked_value="未启用",
+                    )
+                )
+
+            # 检查查询行集硬顶、变更行数熔断与表级访问策略状态
+            items.append(
+                EnvCheckItem(
+                    name="查询行集硬顶与变更行数熔断",
+                    status="ok",
+                    message=(
+                        f"单次查询硬上限 {self.config.max_rows} 行，默认语句超时 {self.config.default_timeout}s，"
+                        f"DML 影响行数熔断上限 {self.config.max_affected_rows} 行。"
+                    ),
+                    masked_value=f"rows<={self.config.max_rows}",
+                )
+            )
+            if any(
+                (
+                    self.config.allowed_schemas,
+                    self.config.denied_schemas,
+                    self.config.allowed_tables,
+                    self.config.denied_tables,
+                )
+            ):
+                items.append(
+                    EnvCheckItem(
+                        name="表级访问策略 (Table Access Policy)",
+                        status="ok",
+                        message=(
+                            f"已启用全局访问边界：allowed_schemas={list(self.config.allowed_schemas)}, "
+                            f"denied_schemas={list(self.config.denied_schemas)}, "
+                            f"allowed_tables={list(self.config.allowed_tables)}, "
+                            f"denied_tables={list(self.config.denied_tables)}。"
+                        ),
+                        masked_value="已生效",
                     )
                 )
 
@@ -560,6 +617,7 @@ class DoctorDiagnostic:
                     )
                 )
             except Exception as err:  # noqa: BLE001
+                safe_err = DynamicDataMasker.sanitize_error_text(str(err), mask_enabled=True)
                 items.append(
                     ConnectionCheckItem(
                         alias=alias,
@@ -567,7 +625,7 @@ class DoctorDiagnostic:
                         masked_url=masked,
                         status="fail",
                         latency_ms=None,
-                        error=f"连接握手失败: {err}",
+                        error=f"连接握手失败: {safe_err}",
                     )
                 )
 

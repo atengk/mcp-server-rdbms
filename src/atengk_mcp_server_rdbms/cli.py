@@ -9,13 +9,18 @@ import argparse
 import importlib.metadata
 import platform
 import sys
+from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 
 from atengk_mcp_server_rdbms.core.audit import AuditLogger
 from atengk_mcp_server_rdbms.core.connection import ConnectionRegistry
-from atengk_mcp_server_rdbms.core.env import resolve_runtime_config
-from atengk_mcp_server_rdbms.core.exceptions import DriverMissingError
+from atengk_mcp_server_rdbms.core.env import is_loopback_host, resolve_runtime_config
+from atengk_mcp_server_rdbms.core.exceptions import (
+    ConfigurationError,
+    DriverMissingError,
+)
+from atengk_mcp_server_rdbms.core.policy import TableAccessPolicy
 from atengk_mcp_server_rdbms.models.config import ServerRuntimeConfig
 from atengk_mcp_server_rdbms.server import create_server
 
@@ -51,9 +56,24 @@ CLI_EPILOG = """
   MCP_RDBMS_SERVER_HOST        HTTP/SSE 监听地址 (默认 127.0.0.1)
   MCP_RDBMS_SERVER_PORT        HTTP/SSE 监听端口 (默认 8000)
   MCP_RDBMS_AUTH_TOKEN         HTTP/SSE 模式下的 Bearer 访问令牌认证门禁
+  MCP_RDBMS_REQUIRE_AUTH       远端 HTTP/SSE 模式强制要求配置访问令牌，缺省拒绝启动 (true/false)
+  MCP_RDBMS_ALLOW_QUERY_TOKEN  是否允许 URL Query (?token=) 传参认证 (默认 true，生产推荐 false)
   MCP_RDBMS_ALLOWED_HOSTS      HTTP/SSE 模式下的 Host 主机白名单 (逗号分隔或 '*' 通配全部)
   MCP_RDBMS_ALLOWED_ORIGINS    HTTP/SSE 模式下的 Origin 来源白名单 (逗号分隔或 '*' 通配全部)
   MCP_RDBMS_CORS_ORIGINS       跨域资源共享 (CORS) 允许来源列表 (逗号分隔或 '*' 通配全部)
+  MCP_RDBMS_MAX_ROWS           查询行集服务端硬上限 (默认 1000)
+  MCP_RDBMS_DEFAULT_TIMEOUT    默认语句超时秒数 (默认 30.0)
+  MCP_RDBMS_MAX_AFFECTED_ROWS  单次 DML 原子变更最大允许影响行数熔断上限 (默认 1000，<=0 关闭)
+  MCP_RDBMS_POOL_SIZE          连接池核心容量 (默认 5)
+  MCP_RDBMS_MAX_OVERFLOW       连接池最大溢出连接数 (默认 10)
+  MCP_RDBMS_POOL_TIMEOUT       获取连接等待超时秒数 (默认 30)
+  MCP_RDBMS_POOL_RECYCLE       空闲连接自动回收周期秒数 (默认 3600)
+  MCP_RDBMS_CONNECT_TIMEOUT    数据库建连握手超时秒数 (默认 10)
+  MCP_RDBMS_READONLY_DBS       环境变量多库模式下显式声明为只读的连接别名 (逗号分隔)
+  MCP_RDBMS_ALLOWED_SCHEMAS    表级访问策略：允许访问的 Schema 白名单 (逗号分隔通配符)
+  MCP_RDBMS_DENIED_SCHEMAS     表级访问策略：拒绝访问的 Schema 黑名单 (逗号分隔通配符，拒绝优先)
+  MCP_RDBMS_ALLOWED_TABLES     表级访问策略：允许访问的数据表白名单 (逗号分隔通配符)
+  MCP_RDBMS_DENIED_TABLES      表级访问策略：拒绝访问的数据表黑名单 (逗号分隔通配符，拒绝优先)
   MCP_RDBMS_SLOW_QUERY_THRESHOLD_MS 慢查询自愈预警阈值毫秒数 (默认 1000.0)
   MCP_RDBMS_MASK_ENABLED       开启全局动态数据脱敏 (true/false，默认 true)
   MCP_RDBMS_MASK_COLUMNS       追加自定义脱敏列模式 (逗号分隔，支持通配符如 salary_*)
@@ -252,6 +272,36 @@ def parse_args(args: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="单字段长文本最大字符截断长度（默认: 2048，<=0 表示关闭截断，支持环境变量 MCP_RDBMS_MAX_TEXT_LENGTH）",
     )
+    parser.add_argument(
+        "--max-rows",
+        type=int,
+        default=None,
+        help="服务端单次查询最大返回行数硬上限（默认: 1000，支持环境变量 MCP_RDBMS_MAX_ROWS）",
+    )
+    parser.add_argument(
+        "--default-timeout",
+        type=float,
+        default=None,
+        help="默认 SQL 语句执行超时秒数（默认: 30.0，支持环境变量 MCP_RDBMS_DEFAULT_TIMEOUT）",
+    )
+    parser.add_argument(
+        "--max-affected-rows",
+        type=int,
+        default=None,
+        help="单次 DML 原子变更最大允许影响行数熔断上限（默认: 1000，<=0 关闭，支持环境变量 MCP_RDBMS_MAX_AFFECTED_ROWS）",
+    )
+    parser.add_argument(
+        "--require-auth",
+        action="store_true",
+        default=False,
+        help="远端 HTTP/SSE 模式下强制要求配置访问令牌，未配置时拒绝启动（支持环境变量 MCP_RDBMS_REQUIRE_AUTH）",
+    )
+    parser.add_argument(
+        "--no-query-token",
+        action="store_true",
+        default=False,
+        help="禁用 URL Query (?token= / ?auth_token=) 传参认证，仅接受 Authorization: Bearer 头部（支持环境变量 MCP_RDBMS_ALLOW_QUERY_TOKEN=false）",
+    )
 
     return parser.parse_args(args)
 
@@ -261,26 +311,42 @@ def build_registry(cfg: ServerRuntimeConfig) -> ConnectionRegistry:
 
     优先级与规则：
     1. 配置文件优先：若指定 config_file，从文件加载全量配置；
-    2. 环境变量多库优先：若存在 multi_db_urls，动态批量注册并设置 default_db；
+    2. 环境变量多库优先：若存在 multi_db_urls，动态批量注册并设置 default_db 与只读标记；
     3. 单连接兜底：若存在 db_url，注册为 default 连接。
 
     @param cfg: 服务器运行时配置实体
     @return: 初始化就绪的 ConnectionRegistry
     """
-    if cfg.config_file:
-        return ConnectionRegistry.from_file(
-            cfg.config_file,
-            mask_enabled=cfg.mask_enabled,
-            mask_columns=cfg.mask_columns,
-        )
+    global_policy = TableAccessPolicy(
+        allowed_schemas=cfg.allowed_schemas,
+        denied_schemas=cfg.denied_schemas,
+        allowed_tables=cfg.allowed_tables,
+        denied_tables=cfg.denied_tables,
+    )
+    registry_kwargs: dict[str, Any] = {
+        "mask_enabled": cfg.mask_enabled,
+        "mask_columns": cfg.mask_columns,
+        "pool_size": cfg.pool_size,
+        "max_overflow": cfg.max_overflow,
+        "pool_timeout": cfg.pool_timeout,
+        "pool_recycle": cfg.pool_recycle,
+        "connect_timeout": cfg.connect_timeout,
+        "max_affected_rows": cfg.max_affected_rows,
+        "access_policy": global_policy,
+    }
 
-    registry = ConnectionRegistry(mask_enabled=cfg.mask_enabled, mask_columns=cfg.mask_columns)
+    if cfg.config_file:
+        return ConnectionRegistry.from_file(cfg.config_file, **registry_kwargs)
+
+    registry = ConnectionRegistry(**registry_kwargs)
+    readonly_set = {alias.lower() for alias in cfg.readonly_dbs}
 
     # 1. 优先加载环境变量注入的多数据库配置 (MCP_RDBMS_DB_<ALIAS>)
     if cfg.multi_db_urls:
         for alias, url in cfg.multi_db_urls.items():
-            is_default = (alias == cfg.default_db)
-            registry.register_url(url, name=alias, is_default=is_default)
+            is_default = alias == cfg.default_db
+            is_ro = alias.lower() in readonly_set
+            registry.register_url(url, name=alias, is_default=is_default, read_only=is_ro)
 
         # 若显式指定了 default_db 且在注册列表中，锁定为默认
         if cfg.default_db and cfg.default_db in registry._profiles:
@@ -292,7 +358,12 @@ def build_registry(cfg: ServerRuntimeConfig) -> ConnectionRegistry:
 
     # 2. 单连接配置（兼容 MCP_RDBMS_DB_URL 与原子字段拼装）
     elif cfg.db_url:
-        registry.register_url(cfg.db_url, name="default", is_default=True)
+        registry.register_url(
+            cfg.db_url,
+            name="default",
+            is_default=True,
+            read_only=("default" in readonly_set),
+        )
 
     return registry
 
@@ -316,8 +387,12 @@ def run_http_server(
     allowed_hosts: tuple[str, ...] | list[str] | None = None,
     allowed_origins: tuple[str, ...] | list[str] | None = None,
     cors_origins: tuple[str, ...] | list[str] | None = None,
+    allow_query_token: bool = True,
+    require_auth: bool = False,
+    allow_dml: bool = False,
+    allow_ddl: bool = False,
 ) -> None:
-    """启动并运行 HTTP 传输层服务（支持可选 Bearer Token 门禁、CORS 与 Uvicorn 调度）.
+    """启动并运行 HTTP 传输层服务（支持 Bearer Token 门禁、非回环安全告警、CORS 与 Uvicorn 调度）.
 
     @param server: 已装配领域工具的 MCPServer 实例
     @param transport: 通信协议（sse 或 streamable-http）
@@ -327,10 +402,34 @@ def run_http_server(
     @param allowed_hosts: 允许的主机 Host 白名单（支持 '*' 通配）
     @param allowed_origins: 允许的来源 Origin 白名单（支持 '*' 通配）
     @param cors_origins: 允许跨域资源共享的 Origin 列表（支持 '*' 通配）
+    @param allow_query_token: 是否允许通过 URL Query 参数传递访问令牌（默认 True）
+    @param require_auth: 是否在缺失访问令牌时强制拒绝启动（默认 False）
+    @param allow_dml: 是否启用了 DML 写权限（用于非回环无令牌高危警示）
+    @param allow_ddl: 是否启用了 DDL 结构变更权限（用于非回环无令牌高危警示）
     """
     import anyio
     import uvicorn
     from mcp.server.transport_security import TransportSecuritySettings
+
+    # 0. 远端网络边缘鉴权防御检查
+    is_non_loopback = not is_loopback_host(host)
+    if not auth_token:
+        if require_auth:
+            raise ConfigurationError(
+                "已启用强制认证保护 (--require-auth / MCP_RDBMS_REQUIRE_AUTH=true)，"
+                "但未配置访问令牌 (MCP_RDBMS_AUTH_TOKEN / --auth-token)，已拒绝启动远端 HTTP 服务。"
+            )
+        if is_non_loopback:
+            if allow_dml or allow_ddl:
+                sys.stderr.write(
+                    f"\n[高危安全警告] 服务正在非回环地址 ({host}:{port}) 以无认证令牌模式启动且已开启写权限 (DML/DDL)！\n"
+                    "请立即配置 MCP_RDBMS_AUTH_TOKEN 或在前置反向代理网关中收敛认证，并建议开启 MCP_RDBMS_REQUIRE_AUTH=true。\n\n"
+                )
+            else:
+                sys.stderr.write(
+                    f"\n[安全告警] 服务正在非回环地址 ({host}:{port}) 以无认证令牌模式启动。"
+                    "若非受信任容器内网/前置反代网关环境，请配置 MCP_RDBMS_AUTH_TOKEN 实施访问控制。\n\n"
+                )
 
     # 1. 构建底层传输层安全设置（DNS Rebinding 防御配置）
     transport_security: TransportSecuritySettings | None = None
@@ -379,7 +478,11 @@ def run_http_server(
     if auth_token:
         from atengk_mcp_server_rdbms.core.auth import TokenAuthMiddleware
 
-        app.add_middleware(TokenAuthMiddleware, token=auth_token)
+        app.add_middleware(
+            TokenAuthMiddleware,
+            token=auth_token,
+            allow_query_token=allow_query_token,
+        )
 
     # 4. 挂载跨域 CORS 中间件（外层，确保未授权 401 响应亦携带 CORS 头）
     if cors_origins:
@@ -452,6 +555,7 @@ def main(args: list[str] | None = None) -> None:
         mask_columns=cfg.mask_columns,
     )
 
+    # 注：max_affected_rows 已装配至 registry，此处不传入固定覆盖值，确保 connections.yaml 单库覆写生效
     server = create_server(
         registry,
         allow_dml=cfg.allow_dml,
@@ -462,6 +566,8 @@ def main(args: list[str] | None = None) -> None:
         slow_query_threshold_ms=cfg.slow_query_threshold_ms,
         strict_functions=cfg.strict_functions,
         max_text_length=cfg.max_text_length,
+        max_rows=cfg.max_rows,
+        default_timeout=cfg.default_timeout,
     )
 
     try:
@@ -477,7 +583,14 @@ def main(args: list[str] | None = None) -> None:
                 allowed_hosts=cfg.allowed_hosts,
                 allowed_origins=cfg.allowed_origins,
                 cors_origins=cfg.cors_origins,
+                allow_query_token=cfg.allow_query_token,
+                require_auth=cfg.require_auth,
+                allow_dml=cfg.allow_dml,
+                allow_ddl=cfg.allow_ddl,
             )
+    except ConfigurationError as exc:
+        sys.stderr.write(f"\n[配置拦截] {exc}\n\n")
+        sys.exit(1)
     except KeyboardInterrupt:
         sys.stderr.write("\n服务已由用户主动终止。\n")
     finally:

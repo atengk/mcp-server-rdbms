@@ -187,3 +187,52 @@ def test_parse_args_and_env_edge_security():
     assert cfg2.allowed_origins == ("https://chat.domain.com",)
     assert cfg2.cors_origins == ("https://chat.domain.com", "https://admin.domain.com")
 
+
+def test_token_auth_middleware_disable_query_token():
+    """验证关闭 allow_query_token 后拒绝 ?token= 传参，仅接受 Authorization: Bearer 头部."""
+    app = Starlette(routes=[Route("/test", endpoint=_dummy_endpoint)])
+    app.add_middleware(TokenAuthMiddleware, token="secret-token-888", allow_query_token=False)
+    client = TestClient(app)
+
+    assert client.get("/test?token=secret-token-888").status_code == 401
+    assert client.get("/test?auth_token=secret-token-888").status_code == 401
+    resp_ok = client.get("/test", headers={"Authorization": "Bearer secret-token-888"})
+    assert resp_ok.status_code == 200
+    assert resp_ok.text == "authenticated"
+
+
+def test_ready_probe_unauthenticated_healthy_standby_and_degraded():
+    """验证 /ready 就绪探针免认证穿透、待命返回 200、健康库返回 200、故障库返回 503."""
+    from atengk_mcp_server_rdbms.core.connection import ConnectionRegistry
+    from atengk_mcp_server_rdbms.server import create_server
+
+    # 1. 待命状态（未配置数据库）
+    standby_app = create_server().sse_app()
+    standby_app.add_middleware(TokenAuthMiddleware, token="secret-token-888")
+    r_standby = TestClient(standby_app).get("/ready")
+    assert r_standby.status_code == 200
+    assert r_standby.json()["status"] == "ready"
+    assert r_standby.json()["mode"] == "standby"
+
+    # 2. 正常 SQLite 内存库 -> 200 ready
+    reg_ok = ConnectionRegistry()
+    reg_ok.register_url("sqlite:///:memory:", name="main")
+    ok_app = create_server(reg_ok).sse_app()
+    ok_app.add_middleware(TokenAuthMiddleware, token="secret-token-888")
+    r_ok = TestClient(ok_app).get("/ready")
+    assert r_ok.status_code == 200
+    assert r_ok.json()["status"] == "ready"
+    assert r_ok.json()["databases"]["main"]["status"] == "ok"
+
+    # 3. 故障库（缺驱动或不可达）-> 503 degraded
+    reg_bad = ConnectionRegistry()
+    reg_bad.register_url("oracle+oracledb://u:SuperSecretPass@127.0.0.1:1521/xe", name="broken")
+    bad_app = create_server(reg_bad).sse_app()
+    bad_app.add_middleware(TokenAuthMiddleware, token="secret-token-888")
+    r_bad = TestClient(bad_app).get("/ready")
+    assert r_bad.status_code == 503
+    assert r_bad.json()["status"] == "degraded"
+    assert r_bad.json()["databases"]["broken"]["status"] == "error"
+    assert "SuperSecretPass" not in r_bad.text
+
+

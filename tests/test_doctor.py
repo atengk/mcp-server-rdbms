@@ -227,4 +227,18 @@ def test_doctor_masking_status_probe():
     assert mask_items2[0].masked_value == "已关闭"
 
 
+def test_doctor_invalid_url_masks_password_and_never_leaks_secret():
+    """验证畸形连接串解析失败时，--doctor 不会将原始明文密码输出至 masked_value 或 message."""
+    malformed_url = "postgresql+psycopg://admin:TopSecret#Pass@localhost:badport/prod"
+    cfg = resolve_runtime_config(args=parse_args(["--db-url", malformed_url]), env={})
+    report = DoctorDiagnostic(config=cfg).diagnose()
+
+    json_dump = report.to_json()
+    assert "TopSecret#Pass" not in json_dump
+    fail_items = [e for e in report.env_audit if e.status == "fail"]
+    assert len(fail_items) >= 1
+    assert "***" in (fail_items[0].masked_value or "")
+
+
+
 

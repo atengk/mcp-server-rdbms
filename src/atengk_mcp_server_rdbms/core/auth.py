@@ -25,16 +25,24 @@ class TokenAuthMiddleware(BaseHTTPMiddleware):
         "message": "无效或缺失的访问令牌 (Invalid or missing Bearer token)",
     }
 
-    PUBLIC_PATHS: ClassVar[set[str]] = {"/health", "/ping"}
+    PUBLIC_PATHS: ClassVar[set[str]] = {"/health", "/ping", "/ready"}
 
-    def __init__(self, app: object, token: str) -> None:
+    def __init__(
+        self,
+        app: object,
+        token: str,
+        *,
+        allow_query_token: bool = True,
+    ) -> None:
         """初始化令牌认证中间件.
 
         @param app: ASGI/Starlette 目标应用实例
         @param token: 预设的标准合规访问令牌明文
+        @param allow_query_token: 是否允许通过 URL Query (?token= / ?auth_token=) 传递令牌（默认 True）
         """
         super().__init__(app)  # type: ignore[arg-type]
         self._token = token.strip()
+        self._allow_query_token = allow_query_token
 
     async def dispatch(
         self, request: Request, call_next: RequestResponseEndpoint
@@ -69,8 +77,8 @@ class TokenAuthMiddleware(BaseHTTPMiddleware):
         if auth_header.startswith("Bearer "):
             candidate_token = auth_header[7:].strip()
 
-        # 2. 兜底提取 URL Query 查询参数（针对浏览器原生 EventSource 缺少自定义 Header 场景）
-        if not candidate_token:
+        # 2. 兜底提取 URL Query 查询参数（仅当 allow_query_token=True 时启用，生产环境可关闭防日志泄露）
+        if not candidate_token and self._allow_query_token:
             candidate_token = (
                 request.query_params.get("token")
                 or request.query_params.get("auth_token")

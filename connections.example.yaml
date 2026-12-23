@@ -21,6 +21,19 @@ connections:
     # 是否开启独立只读保护 (默认 true，设为 false 配合 --allow-dml 可执行增删改)
     read_only: false
     is_default: true
+    # 可选连接池与建连超时参数（缺省继承全局 MCP_RDBMS_POOL_* 默认值）
+    # pool_size: 5
+    # max_overflow: 10
+    # pool_timeout: 30
+    # pool_recycle: 3600
+    # connect_timeout: 10
+    # 可选单库 DML 最大影响行数熔断上限（<=0 关闭限制）
+    # max_affected_rows: 1000
+    # 可选单库表级访问策略（黑名单与全局取并集，白名单覆盖全局）
+    # allowed_schemas: ["public", "sales"]
+    # denied_schemas: ["hr_secret"]
+    # allowed_tables: ["orders*", "users"]
+    # denied_tables: ["*_audit", "user_secrets"]
 
   # ----------------------------------------------------------------------------
   # 示例 2: MySQL 只读分析从库 (包含密码特殊字符 URL 编码示范)

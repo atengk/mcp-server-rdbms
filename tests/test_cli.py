@@ -354,5 +354,37 @@ def test_parse_args_max_text_length():
     assert args_zero.max_text_length == 0
 
 
+def test_build_registry_readonly_dbs_and_require_auth_guard():
+    """测试环境变量多库 MCP_RDBMS_READONLY_DBS 单库只读控制与 --require-auth 阻断."""
+    from atengk_mcp_server_rdbms.cli import build_registry, run_http_server
+    from atengk_mcp_server_rdbms.core.env import resolve_runtime_config
+    from atengk_mcp_server_rdbms.core.exceptions import ConfigurationError
+
+    env = {
+        "MCP_RDBMS_DB_PROD": "sqlite:///:memory:",
+        "MCP_RDBMS_DB_STAGING": "sqlite:///:memory:",
+        "MCP_RDBMS_READONLY_DBS": "prod",
+        "MCP_RDBMS_DENIED_TABLES": "*_secret*",
+    }
+    cfg = resolve_runtime_config(args=parse_args([]), env=env)
+    reg = build_registry(cfg)
+    assert reg.is_read_only("prod") is True
+    assert reg.is_read_only("staging") is False
+    assert reg.get_effective_policy("prod").is_table_allowed("user_secret") is False
+
+    server = create_server(reg)
+    with pytest.raises(ConfigurationError) as exc_info:
+        run_http_server(
+            server,
+            transport="sse",
+            host="0.0.0.0",
+            port=8000,
+            auth_token=None,
+            require_auth=True,
+        )
+    assert "MCP_RDBMS_AUTH_TOKEN" in str(exc_info.value)
+
+
+
 
 
