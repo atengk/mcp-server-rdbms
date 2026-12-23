@@ -196,3 +196,46 @@ async def test_schema_tools_offloaded_to_threadpool(schema_setup):
     with patch("anyio.to_thread.run_sync", wraps=__import__("anyio").to_thread.run_sync) as spy_run_sync:
         await server.call_tool("schema_describe_table", {"table_name": "users"})
         assert spy_run_sync.called
+
+
+@pytest.mark.asyncio
+async def test_schema_tools_enforce_table_access_policy_and_limit():
+    """测试 schema_list_tables 与 schema_describe_table 强制执行表级访问策略及 limit 限制."""
+    from atengk_mcp_server_rdbms.core.policy import TableAccessPolicy
+
+    policy = TableAccessPolicy(
+        allowed_tables=("users", "orders"),
+        denied_tables=("orders",),
+    )
+    registry = ConnectionRegistry(access_policy=policy)
+    registry.register_url("sqlite:///:memory:", name="default")
+    engine = registry.get_engine("default")
+    with engine.begin() as conn:
+        conn.execute(text("CREATE TABLE users (id INTEGER PRIMARY KEY)"))
+        conn.execute(text("CREATE TABLE orders (id INTEGER PRIMARY KEY)"))
+        conn.execute(text("CREATE TABLE secret_keys (id INTEGER PRIMARY KEY)"))
+
+    server = MCPServer(name="test-acl-schema")
+    register_schema_tools(server, registry)
+
+    # 1. schema_list_tables 仅暴露策略允许的表（orders 被拒绝优先剔除，secret_keys 不在白名单）
+    res = await server.call_tool("schema_list_tables", {})
+    names = [t["name"] for t in res.structured_content["tables"]]
+    assert names == ["users"]
+
+    # 2. schema_describe_table 拦截黑名单与未授权表
+    with pytest.raises(ToolError) as exc_denied:
+        await server.call_tool("schema_describe_table", {"table_name": "orders"})
+    assert "访问策略" in str(exc_denied.value)
+
+    # 3. 验证 limit 参数收敛表清单返回数量
+    reg2 = ConnectionRegistry()
+    reg2.register_url("sqlite:///:memory:", name="default")
+    with reg2.get_engine("default").begin() as conn:
+        for i in range(5):
+            conn.execute(text(f"CREATE TABLE t_{i} (id INTEGER PRIMARY KEY)"))
+    srv2 = MCPServer(name="test-limit-schema")
+    register_schema_tools(srv2, reg2)
+    limited = await srv2.call_tool("schema_list_tables", {"limit": 2})
+    assert len(limited.structured_content["tables"]) == 2
+
