@@ -187,3 +187,38 @@ def test_audit_logger_sanitizes_insert_statements(tmp_path: Path):
     assert "normal_note" in recorded_sql
 
 
+def test_audit_logger_tail_read_and_zero_backup_rotation(tmp_path: Path):
+    """测试倒序分块尾读大日志文件与 backup_count=0 轮转不残留孤儿 .1 切片."""
+    log_file = tmp_path / "tail_audit.log"
+    logger = AuditLogger(log_file=str(log_file), max_bytes=10 * 1024 * 1024)
+
+    # 写入 120 条事件，跨多个 8KB 读取分块
+    for i in range(120):
+        logger.record(
+            operation="sql_dml",
+            db="default",
+            statements=[f"UPDATE items SET v = {i} WHERE id = {i} -- {'x' * 200}"],
+            status="SUCCESS",
+            rows_affected=i,
+        )
+
+    recent = logger.get_recent_events(limit=5)
+    assert len(recent) == 5
+    # 验证最新在前倒序
+    assert [e["rows_affected"] for e in recent] == [119, 118, 117, 116, 115]
+
+    # 验证 backup_count=0 触发轮转时不生成 .1 备份文件
+    rot_log = tmp_path / "no_backup.log"
+    rot_logger = AuditLogger(log_file=str(rot_log), max_bytes=200, backup_count=0)
+    for i in range(5):
+        rot_logger.record(
+            operation="sql_dml",
+            db="default",
+            statements=[f"UPDATE t SET a = {i} WHERE id = {i}"],
+            status="SUCCESS",
+        )
+    assert rot_log.exists()
+    assert not tmp_path.joinpath("no_backup.log.1").exists()
+
+
+

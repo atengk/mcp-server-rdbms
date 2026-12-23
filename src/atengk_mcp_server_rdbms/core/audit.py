@@ -5,6 +5,9 @@ mcp-server-rdbms: 数据库写操作与变更独立审计流水记录器及日�
 @since 2026-10-04
 """
 
+import json
+import logging
+import os
 import threading
 from functools import partial
 from pathlib import Path
@@ -14,6 +17,8 @@ import anyio
 
 from atengk_mcp_server_rdbms.core.masker import DynamicDataMasker
 from atengk_mcp_server_rdbms.models.audit import AuditEvent
+
+logger = logging.getLogger(__name__)
 
 
 class AuditLogger:
@@ -119,17 +124,32 @@ class AuditLogger:
 
         return cleaned
 
+    @staticmethod
+    def _restrict_file_permissions(path: Path) -> None:
+        """在 POSIX 系统上将审计日志文件收敛为仅属主可读写（0600），Windows 平台优雅跳过."""
+        if os.name == "nt":
+            return
+        try:
+            os.chmod(path, 0o600)
+        except OSError as exc:
+            logger.debug("设置审计日志文件权限 0600 失败 (%s): %s", path, exc)
+
     def _rotate_if_needed(self, incoming_bytes_len: int) -> None:
         """检查并执行日志切片轮转 (Log Rotation).
 
-        当当前日志大小加上新增写入大小超过 max_bytes 时，
-        将现有切片依次向后移动：`audit.log.N-1` -> `audit.log.N`，最后将 `audit.log` 移为 `audit.log.1`。
+        当当前日志大小加上新增写入大小超过 max_bytes 时：
+        - 若 backup_count <= 0，直接清空/删除当前活动日志且不残留孤儿切片；
+        - 否则将现有切片依次向后移动：`audit.log.N-1` -> `audit.log.N`，最后将 `audit.log` 移为 `audit.log.1`。
         """
         if self.max_bytes <= 0 or not self.log_path.exists():
             return
 
         current_size = self.log_path.stat().st_size
         if current_size + incoming_bytes_len <= self.max_bytes:
+            return
+
+        if self.backup_count <= 0:
+            self.log_path.unlink(missing_ok=True)
             return
 
         # 1. 滚动已有的历史切片
@@ -229,9 +249,12 @@ class AuditLogger:
             # 检查并执行切片轮转
             self._rotate_if_needed(len(raw_bytes))
 
+            existed_before = self.log_path.exists()
             # 追加写入
             with open(self.log_path, "a", encoding="utf-8") as f:
                 f.write(line)
+            if not existed_before:
+                self._restrict_file_permissions(self.log_path)
 
     async def record_async(
         self,
@@ -260,31 +283,53 @@ class AuditLogger:
         await anyio.to_thread.run_sync(func)
 
     def get_recent_events(self, limit: int = 50) -> list[dict[str, Any]]:
-        """获取最近落盘的审计事件列表（按发生时间由新到旧倒序返回）.
+        """获取最近落盘的审计事件列表（倒序分块尾读，避免大日志文件整文件载入内存）.
 
         @param limit: 最多返回的记录条数（默认 50 条）
-        @return: 审计事件字典列表
+        @return: 审计事件字典列表（按发生时间由新到旧倒序）
         """
-        if not self.log_path.exists():
+        if limit <= 0 or not self.log_path.exists():
             return []
 
-        import json
-
         events: list[dict[str, Any]] = []
+        chunk_size = 8192
+
         with self._lock:
             try:
-                with open(self.log_path, encoding="utf-8", errors="replace") as f:
-                    lines = f.readlines()
-                for line in reversed(lines):
-                    line_str = line.strip()
-                    if not line_str:
-                        continue
-                    try:
-                        events.append(json.loads(line_str))
-                        if len(events) >= limit:
-                            break
-                    except (json.JSONDecodeError, ValueError):
-                        pass
+                with open(self.log_path, "rb") as f:
+                    f.seek(0, os.SEEK_END)
+                    pos = f.tell()
+                    remainder = b""
+
+                    while pos > 0 and len(events) < limit:
+                        read_size = min(chunk_size, pos)
+                        pos -= read_size
+                        f.seek(pos)
+                        chunk = f.read(read_size)
+                        buffer = chunk + remainder
+                        lines = buffer.split(b"\n")
+                        # 首段可能跨块截断，留待下一轮与更前块拼接
+                        remainder = lines[0]
+                        complete_lines = lines[1:]
+
+                        for raw_line in reversed(complete_lines):
+                            line_str = raw_line.decode("utf-8", errors="replace").strip()
+                            if not line_str:
+                                continue
+                            try:
+                                events.append(json.loads(line_str))
+                                if len(events) >= limit:
+                                    break
+                            except (json.JSONDecodeError, ValueError):
+                                continue
+
+                    if len(events) < limit and remainder:
+                        line_str = remainder.decode("utf-8", errors="replace").strip()
+                        if line_str:
+                            try:
+                                events.append(json.loads(line_str))
+                            except (json.JSONDecodeError, ValueError) as exc:
+                                logger.debug("忽略审计日志首行损坏 JSON 记录: %s", exc)
             except OSError:
                 return []
         return events

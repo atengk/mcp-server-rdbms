@@ -215,3 +215,97 @@ def test_mask_disabled():
     masked, cols = masker.mask_row(row)
     assert masked == row
     assert cols == []
+
+
+def test_snowflake_ids_and_order_numbers_not_falsely_masked():
+    """测试 16~19 位雪花主键 ID（即使碰巧通过 Luhn）与非校验流水号不被误脱敏."""
+    masker = DynamicDataMasker()
+    # 180000000000000008 长度为 18 位且碰巧通过 Luhn 校验
+    row = {
+        "id": 180000000000000008,
+        "order_id": "180000000000000008",
+        "trace_id": 184567890123456789,
+        "order_no": "202612230001234567",  # 18位，非 Luhn、非合法身份证
+        "remark": "流水号 202612230001234567 已完成",
+    }
+    masked, cols = masker.mask_row(row)
+    assert masked == row
+    assert cols == []
+
+
+def test_luhn_and_gb11643_value_sniffing_on_aliased_columns():
+    """测试别名列下，合法 Luhn 银行卡与合法 GB 11643 身份证仍能精准嗅探脱敏，伪号不误伤."""
+    masker = DynamicDataMasker()
+    row = {
+        "col_card": "6222021234567894",         # 合法 Luhn 16位卡号
+        "col_id18": "11010519491231002X",       # 合法 GB 11643 18位身份证
+        "col_fake_id": "110105194912310021",    # 错误校验位，不误伤
+        "col_fake_card": "6222021234567891",    # 非 Luhn，不误伤
+        "bank_card": "6222021234567891",        # 显式银行卡列：即使测试假校验位也必须脱敏
+        "id_card": "110105194912310021",        # 显式身份证列：即使测试假校验位也必须脱敏
+    }
+    masked, cols = masker.mask_row(row)
+    assert masked["col_card"] == "6222********7894"
+    assert masked["col_id18"] == "110105********002X"
+    assert masked["col_fake_id"] == "110105194912310021"
+    assert masked["col_fake_card"] == "6222021234567891"
+    assert masked["bank_card"] == "6222********7891"
+    assert masked["id_card"] == "110105********0021"
+    assert set(cols) == {"col_card", "col_id18", "bank_card", "id_card"}
+
+
+def test_custom_mask_columns_covers_non_string_types():
+    """测试自定义 mask_columns 覆盖 UUID、日期、bytes 与嵌套字典等全部非 None 类型."""
+    import uuid
+    from datetime import UTC, date, datetime
+
+    masker = DynamicDataMasker(mask_columns=("user_uuid", "birth_*", "raw_bin", "ext_meta"))
+    row = {
+        "user_uuid": uuid.UUID("12345678-1234-5678-1234-567812345678"),
+        "birth_date": date(1995, 6, 15),
+        "birth_at": datetime(1995, 6, 15, 8, 30, 0, tzinfo=UTC),
+        "raw_bin": b"secret-binary-payload",
+        "ext_meta": {"a": 1, "b": "hello"},
+    }
+    masked, cols = masker.mask_row(row)
+    for k in row:
+        assert masked[k] == "******"
+        assert k in cols
+
+
+def test_sanitize_multiline_insert_with_commas_and_url_creds():
+    """测试含逗号字符串字面量、多行 VALUES 的 INSERT 及连接串凭据净化."""
+    masker = DynamicDataMasker()
+    sql = (
+        "INSERT INTO users (id, note, password, email) VALUES "
+        "(1, 'hello, world', 'secPwd#1', 'a@b.com'), "
+        "(2, 'it''s, fine', 'secPwd#2', 'c@d.com')"
+    )
+    sanitized = masker.sanitize_sql_or_error_text(sql)
+    assert "secPwd#1" not in sanitized
+    assert "secPwd#2" not in sanitized
+    assert "hello, world" in sanitized
+    assert "it''s, fine" in sanitized
+    assert sanitized.count("'******'") == 2
+
+    err = "connect failed: postgresql+psycopg://admin:TopSecret123@db.prod.local:5432/app"
+    clean_err = masker.sanitize_sql_or_error_text(err)
+    assert "TopSecret123" not in clean_err
+    assert "admin:***@db.prod.local" in clean_err
+
+    # 含 password= 文本的 INSERT 与 INSERT OR REPLACE 净化不破坏引号边界
+    tricky = "INSERT INTO users (note, password) VALUES ('password = a, b', 'RealSecret99')"
+    clean_tricky = masker.sanitize_sql_or_error_text(tricky)
+    assert "RealSecret99" not in clean_tricky
+
+    replace_sql = "INSERT OR REPLACE INTO users (id, password) VALUES (1, 'ReplaceSec123')"
+    clean_replace = masker.sanitize_sql_or_error_text(replace_sql)
+    assert "ReplaceSec123" not in clean_replace
+
+    # 密码内嵌 / 与 @ 的畸形 URL 仍完整脱敏，且 mask_enabled=False 时错误净化依然剥离凭据
+    malformed = "error on postgresql+psycopg://admin:p@ss/w#rd@localhost:badport/prod"
+    clean_malformed = DynamicDataMasker.sanitize_error_text(malformed, mask_enabled=False)
+    assert "p@ss/w#rd" not in clean_malformed
+    assert "admin:***@localhost:badport/prod" in clean_malformed
+
+

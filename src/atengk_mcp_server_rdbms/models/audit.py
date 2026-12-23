@@ -26,3 +26,4 @@ class AuditEvent(BaseModel):
     rows_affected: int = 0
     duration_ms: float = 0.0
     error: str | None = None
+    dry_run: bool = False
